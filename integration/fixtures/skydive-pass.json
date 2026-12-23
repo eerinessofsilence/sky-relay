@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "source": "finish",
+  "saved": true,
+  "binding": {
+    "project": {
+      "root": "/synthetic/project",
+      "worktree": "tree-a",
+      "target": "fixture",
+      "build": "abcdef0123456789abcdef0123456789",
+      "phase": "04"
+    },
+    "run": "run-01",
+    "ticket": "ticket-01",
+    "id": "toggle",
+    "executor": "skydive",
+    "owner": "owner-01",
+    "job": "job-01",
+    "expectsText": true
+  },
+  "proof": {
+    "before": "observation-1",
+    "after": "observation-2",
+    "independent": true,
+    "effectVerified": true,
+    "idle": true,
+    "focusLost": false,
+    "panelLost": false,
+    "unexpectedVoice": false
+  },
+  "summary": {
+    "run": "run-01",
+    "target": "fixture",
+    "build": "abcdef012345",
+    "phase": "04",
+    "active": null,
+    "results": {
+      "toggle": "PASS"
+    },
+    "observations": {
+      "toggle": {
+        "product": "PASS",
+        "execution": "completed",
+        "executor": "skydive"
+      }
+    },
+    "outcome": {
+      "run": "run-01",
+      "ticket": "ticket-01",
+      "id": "toggle",
+      "job": "job-01",
+      "channel": "text",
+      "method": "text_button",
+      "execution": "completed",
+      "product": "PASS",
+      "recorded": true,
+      "needs_reconciliation": false,
+      "stop_requested": false,
+      "delivered": true,
+      "expected_found": true,
+      "stopped": null,
+      "working_ms": 5200,
+      "reserved_seconds": 15
+    }
+  }
+}

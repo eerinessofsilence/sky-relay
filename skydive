@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$(realpath "$0")")"
+app="$PWD/.build/Skydive Voice.app"
+bin="$app/Contents/MacOS/skydive-voice"
+
+help() {
+  cat <<'HELP'
+skydive --check       Проверить плашку Skydive локально, до 30 с, без отправки
+skydive --on          Озвучивать видимые и новые ответы через ElevenLabs до --off
+skydive --once        Озвучить один ответ через ElevenLabs и остановиться
+skydive --limit 120   Месячный лимит символов от 1 до 150000
+skydive --off         Остановить захват и звук (также --stop)
+skydive --replay      Повторить последний звук из памяти
+skydive --volume 35   Громкость голоса от 0 до 100
+skydive --speed 1.2   Темп от 0.5 до 2.0, обычный 1.0
+skydive --pause       Приостановить чтение и звук в режиме --on
+skydive --resume      Продолжить сеанс
+skydive --stats       Задержка, возможные пропуски, кэш и расход
+skydive --autostart status|on|off   Запуск при входе в Mac без чтения экрана
+skydive --status      Состояние и результат проверки
+skydive --usage       Расход символов
+skydive --setup       Голоса и ключ через скрытый ввод после --quit
+skydive --access      Запросить доступ macOS к записи экрана
+skydive --quit        Завершить фоновый процесс
+HELP
+}
+case "${1:-}" in
+  ""|--help|-h) help; exit 0 ;;
+  --setup)
+    [ "$#" -eq 1 ] || exit 64
+    cmd=setup ;;
+  --limit)
+    [ "$#" -eq 2 ] || exit 64
+    case "$2" in ""|*[!0-9]*|0*) exit 64 ;; esac
+    [ "$2" -le 150000 ] || exit 64
+    cmd="limit-$2" ;;
+  --speed)
+    [ "$#" -eq 2 ] || exit 64
+    case "$2" in 0.[5-9]|0.[5-9][0-9]|1|1.[0-9]|1.[0-9][0-9]|2|2.0|2.00) ;; *) exit 64 ;; esac
+    cmd="speed-$2" ;;
+  --autostart)
+    [ "$#" -eq 2 ] || exit 64
+    case "$2" in on|off|status) cmd="autostart-$2" ;; *) exit 64 ;; esac ;;
+  --volume)
+    case "${2:-}" in [0-9]|[1-9][0-9]|100) ;; *) help >&2; exit 64 ;; esac
+    [ "$#" -eq 2 ] || exit 64
+    cmd="volume-$2" ;;
+  --on|--once|--off|--check|--access|--status|--stats|--pause|--resume|--usage|--stop|--replay|--quit)
+    [ "$#" -eq 1 ] || exit 64
+    cmd=${1#--}
+    case "$cmd" in on) cmd=listen ;; off) cmd=stop ;; esac ;;
+  *) help >&2; exit 64 ;;
+esac
+if [ ! -x "$bin" ]; then echo "Нужна сборка Packaging/build-app.sh" >&2; exit 69; fi
+case "$cmd" in
+  check|listen|once|limit-*|access|volume-*|speed-*|stats|autostart-*|usage)
+    if ! "$bin" status >/dev/null; then
+      open -g "$app"
+      for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if "$bin" status >/dev/null; then break; fi
+        sleep 0.2
+      done
+    fi ;;
+esac
+exec "$bin" "$cmd"

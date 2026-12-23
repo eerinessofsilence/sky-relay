@@ -1,0 +1,382 @@
+import Foundation
+import ReplyRecognition
+
+/// Все переходы, запуск POST и постановка буфера сериализованы.
+/// Идентификатор операции меняется до отмены транспорта и очистки плеера.
+@MainActor package final class SpeechController {
+    package enum Mode { case off, paused, online, local }
+    package private(set) var mode = Mode.off
+    package private(set) var error: SpeechError?
+    package private(set) var warnings = Set<Scope>()
+    package var busy: Bool { token != nil }
+    package var canReplay: Bool { !outputSuspended && !busy && replayData != nil }
+    private var requestStart: Duration?
+    package private(set) var sentAt: ContinuousClock.Instant?
+    package private(set) var firstPacket: Duration?
+    package private(set) var firstBuffer: Duration?
+
+    private let transport: any Transport
+    private let keys: any KeySource
+    private let ledger: any Accounting
+    private let player: any Player
+    private let now: () -> Duration
+    private let date: () -> Date
+    private var approval: Approval?
+    private var library: PhraseLibrary?
+    private var events = Set<UUID>()
+    private var credentialsBlocked = false
+    private var latestSequence: UInt64?
+    private var token: UUID?
+    private var generation = UUID()
+    private var pending: Order?
+    private var currentID: String?
+    private var cancel: (() -> Void)?
+    private var monitor: Task<Void, Never>?
+    private var deadline: Duration?
+    private var pcm = PCM()
+    private var reported: Int?
+    private var buffers = 0
+    private var scheduledBytes = 0
+    private var outputVersion: UInt64 = 0
+    private var outputSuspended = false
+    private var ended = false
+    private var replayData: Data?
+    private var completedAudio: ((Data) -> Void)?
+    private var firstAudio: ((Bool) -> Void)?
+    package private(set) var cacheHit = false
+
+    package init(transport: any Transport, keys: any KeySource, ledger: any Accounting,
+                 player: any Player, now: @escaping () -> Duration,
+                 date: @escaping () -> Date = Date.init) {
+        self.transport = transport
+        self.keys = keys
+        self.ledger = ledger
+        self.player = player
+        self.now = now
+        self.date = date
+    }
+
+    package func activate(_ approval: Approval) throws {
+        stop()
+        guard !credentialsBlocked else { throw SpeechError.key }
+        try validate(approval)
+        self.approval = approval
+        mode = .online
+        watch()
+    }
+
+    package func activateLocal(_ library: PhraseLibrary) {
+        stop()
+        self.library = library
+        mode = .local
+    }
+
+    package func pause() { stop(); mode = .paused }
+
+    // Смена устройства не отменяет запрос. Завершаем приём PCM в памяти.
+    package func suspendOutput() {
+        guard !outputSuspended else { return }
+        outputSuspended = true
+        outputVersion &+= 1
+        pcm.rewindScheduled(scheduledBytes)
+        scheduledBytes = 0
+        buffers = 0
+        player.stop()
+    }
+
+    package func resumeOutput() {
+        guard outputSuspended else { return }
+        outputSuspended = false
+        guard let token else { return }
+        do { try pump(token) }
+        catch { fail(error as? SpeechError ?? .player) }
+    }
+
+    package func stop() {
+        outputSuspended = false
+        cacheHit = false
+        requestStart = nil
+        sentAt = nil
+        firstPacket = nil
+        firstBuffer = nil
+        generation = UUID()
+        mode = .off
+        latestSequence = nil
+        approval = nil
+        library = nil
+        replayData = nil
+        pending = nil
+        monitor?.cancel()
+        monitor = nil
+        clearOperation()
+    }
+
+    private func clearOperation() {
+        token = nil
+        completedAudio = nil
+        firstAudio = nil
+        player.stop()
+        cancel?()
+        cancel = nil
+        deadline = nil
+        currentID = nil
+        pcm = PCM()
+        buffers = 0
+        scheduledBytes = 0
+        reported = nil
+        ended = false
+    }
+
+    private func fail(_ reason: SpeechError) {
+        if reason == .key || reason == .http(401) || reason == .http(403) { credentialsBlocked = true }
+        pause()
+        error = reason
+    }
+
+    private func validate(_ approval: Approval) throws {
+        let time = now()
+        guard approval.session.isActive(at: time) else { throw SpeechError.expired }
+        switch approval.purpose {
+        case .conversation(_, let verified), .approved(_, _, let verified):
+            guard verified() else { throw SpeechError.denied }
+        case .pilot: break
+        }
+    }
+
+    private func watch() {
+        monitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, let self else { return }
+                self.tick()
+            }
+        }
+    }
+
+    func tick() {
+        guard let approval else { return }
+        do {
+            try validate(approval)
+            if let deadline, now() >= deadline { throw SpeechError.timeout }
+        } catch { fail(error as? SpeechError ?? .denied) }
+    }
+
+    package func speak(_ reply: VerifiedReply) async throws {
+        guard let approval else { throw SpeechError.denied }
+        let order = try Order(reply: reply, approval: approval)
+        try check(order, approval)
+        if let latestSequence, reply.sequence <= latestSequence { throw SpeechError.duplicate }
+        latestSequence = reply.sequence
+        if busy {
+            pending = order
+            return
+        }
+        try await send(order, approval)
+    }
+
+    /// Каждая проба требует отдельного вызова. Очередь и переход к другой модели исключены.
+    package func speakApproved(cache: CaptionAudioCache? = nil, started: ((Bool) -> Void)? = nil,
+                               current: @MainActor () -> Bool = { true }) async throws {
+        guard let approval, !busy else { throw SpeechError.denied }
+        let order = try Order(approved: approval, now: now())
+        firstAudio = started
+        if let cache, approval.captionNumber != nil, approval.session.deadline == nil {
+            try check(order, approval)
+            let key = CaptionAudioCache.Key(text: order.text, voice: order.voice, language: order.language)
+            if let pcm = cache.lookup(key) {
+                guard current() else { firstAudio = nil; return }
+                cacheHit = true
+                try play(pcm)
+                return
+            }
+            completedAudio = { [weak cache] in cache?.store($0, for: key) }
+        }
+        try await send(order, approval, current: current)
+    }
+
+    package func sample(_ slot: Int) async throws {
+        guard let approval, !busy else { throw SpeechError.denied }
+        try await send(Order(slot: slot, approval: approval, now: now()), approval)
+    }
+
+    private func check(_ order: Order, _ approval: Approval) throws {
+        try validate(approval)
+        guard mode == .online, !credentialsBlocked else { throw SpeechError.denied }
+        let age = now() - order.created
+        guard age >= .zero, age <= .seconds(5) else { throw SpeechError.expired }
+        guard !order.text.isEmpty, order.text.utf16.count <= approval.limits.reply else { throw SpeechError.length }
+    }
+
+    private func send(_ order: Order, _ approval: Approval, current: @MainActor () -> Bool = { true }) async throws {
+        try check(order, approval)
+        let op = UUID()
+        token = op
+        currentID = order.id
+        error = nil
+        warnings = []
+        let id = order.id, session = approval.session.id, limits = approval.limits
+        let payload = Payload(text: order.text, model_id: order.voice.model.rawValue, language_code: order.language)
+        var reserved = false
+        do {
+            let key = try await Task.detached { [keys] in
+                do { return try keys.read() } catch { throw SpeechError.key }
+            }.value
+            guard op == token, !Task.isCancelled else { throw SpeechError.interrupted }
+            try check(order, approval)
+            let request = try ElevenLabs.request(voice: order.voice, payload: payload, key: key)
+            let instant = date()
+            let crossed = try await Task.detached { [ledger] in
+                try ledger.reserve(id: id, session: session, count: payload.units, limits: limits, now: instant)
+            }.value
+            reserved = true
+            guard op == token, !Task.isCancelled else { throw SpeechError.interrupted }
+            try check(order, approval)
+            guard current() else {
+                reserved = false
+                try ledger.settle(id: id, outcome: .unsent, reported: nil)
+                clearOperation()
+                return
+            }
+            warnings = crossed
+            deadline = now() + .seconds(10)
+            let url = try ElevenLabs.endpoint(order.voice)
+            requestStart = now()
+            sentAt = .now
+            cancel = try transport.start(request, voice: order.voice) { [weak self] event in
+                self?.receive(event, url: url, op: op)
+            }
+            replayData = nil
+        } catch {
+            var reason = error as? SpeechError ?? .storage
+            if reserved {
+                do { try ledger.settle(id: id, outcome: .unsent, reported: nil) }
+                catch { reason = .storage }
+            }
+            if op == token {
+                if reason == .duplicate { clearOperation() }
+                else { fail(reason) }
+            }
+            throw reason
+        }
+    }
+
+    private func receive(_ event: StreamEvent, url: URL, op: UUID) {
+        guard op == token, !ended, let id = currentID else { return }
+        tick()
+        guard op == token else { return }
+        do {
+            switch event {
+            case let .response(actual, status, type, size, cost):
+                guard actual == url else { throw SpeechError.address }
+                guard status == 200 else { throw SpeechError.http(status) }
+                try pcm.accept(type, size: size)
+                if let cost, cost >= 0 { reported = cost }
+            case .bytes(let data):
+                guard !data.isEmpty else { return }
+                try pcm.append(data)
+                if let requestStart {
+                    let elapsed = now() - requestStart
+                    if firstPacket == nil { firstPacket = elapsed }
+                    if approval?.captionNumber != nil, let firstPacket {
+                        pcm.observeArrival(elapsed: elapsed - firstPacket)
+                    }
+                }
+                deadline = now() + .seconds(5)
+            case .end:
+                try pcm.validateEnd()
+                deadline = nil
+                ended = true
+                cancel = nil
+                try ledger.settle(id: id, outcome: .completed, reported: reported)
+            case .failure(let reason): throw reason
+            }
+            try pump(op)
+        } catch { fail(error as? SpeechError ?? .interrupted) }
+    }
+
+    // Не более трёх запланированных блоков. Стоп всегда очищает очередь узла.
+    private func pump(_ op: UUID) throws {
+        guard !outputSuspended else { return }
+        let version = outputVersion
+        let device = player as? any BufferedPlayer
+        if device != nil, !ended, let approval, case .approved(_, .example, _) = approval.purpose {
+            return // Короткие голосовые пробы загружаем полностью до начала звучания.
+        }
+        while buffers < 3, let block = try pcm.next(final: ended, device: device != nil) {
+            if let approval { try validate(approval) }
+            buffers += 1
+            let size = block.count
+            scheduledBytes += size
+            do {
+                let done: @MainActor @Sendable () -> Void = { [weak self] in
+                    guard let self, self.token == op, self.outputVersion == version else { return }
+                    self.buffers -= 1
+                    self.scheduledBytes -= size
+                    do { try self.pump(op) }
+                    catch { self.fail(error as? SpeechError ?? .player) }
+                }
+                if let device { try device.enqueue(block, final: ended && pcm.empty, played: done) }
+                else { try player.schedule(block, played: done) }
+                if firstBuffer == nil, let requestStart { firstBuffer = now() - requestStart }
+                if let started = firstAudio {
+                    firstAudio = nil
+                    started(cacheHit)
+                }
+            } catch { throw SpeechError.player }
+        }
+        guard ended, buffers == 0 else { return }
+        completedAudio?(pcm.data)
+        replayData = pcm.data
+        clearOperation()
+        if let next = pending, let approval {
+            pending = nil
+            let generation = self.generation
+            Task { [weak self] in
+                guard let self, !self.busy, self.generation == generation else { return }
+                do { try await self.send(next, approval) }
+                catch {
+                    if self.generation == generation { self.error = error as? SpeechError ?? .interrupted }
+                }
+            }
+        }
+    }
+
+    package func notify(_ event: Phrase, id: UUID) throws {
+        guard mode == .local, let library else { throw SpeechError.denied }
+        guard events.insert(id).inserted else { throw SpeechError.duplicate }
+        guard !busy else { throw SpeechError.denied }
+        try play(library.clip(event))
+    }
+
+    /// Только локальный сигнал постоянной амплитуды с плавными краями.
+    package func checkContinuity() throws {
+        guard mode == .local, !busy else { throw SpeechError.denied }
+        let samples: [Int16] = (0..<48000).map { n in
+            let t = Double(n) / 24000
+            let level = min(1, Double(min(n, 47999 - n)) / 1200)
+            return Int16(4000 * level * sin(2 * .pi * (300 * t + 60 * t * t))).littleEndian
+        }
+        try play(samples.withUnsafeBytes { Data($0) })
+    }
+
+    package func replay() throws {
+        guard !outputSuspended, !busy, let replayData, mode == .online || mode == .local else { throw SpeechError.denied }
+        if let approval { try validate(approval) }
+        try play(replayData)
+    }
+
+    private func play(_ data: Data) throws {
+        let op = UUID()
+        token = op
+        ended = true
+        do {
+            try pcm.accept("audio/pcm", size: data.count)
+            try pcm.append(data)
+            try pump(op)
+        } catch {
+            let reason = error as? SpeechError ?? .player
+            fail(reason)
+            throw reason
+        }
+    }
+}

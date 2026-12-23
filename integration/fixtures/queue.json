@@ -1,0 +1,11 @@
+{
+  "remaining": 45,
+  "batch": { "items": 1, "seconds": 15, "surface": "settings" },
+  "pending": [
+    { "id": "p1", "priority": 1, "seconds": 5, "ready": true },
+    { "id": "p0-long", "priority": 0, "seconds": 12, "ready": true },
+    { "id": "p0-short", "priority": 0, "seconds": 9, "ready": true },
+    { "id": "waiting", "priority": 0, "seconds": 5, "ready": false },
+    { "id": "opt-in", "priority": 3, "seconds": 5, "ready": true }
+  ]
+}

@@ -1,0 +1,53 @@
+# Swift Package Manager и Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcresult/
+*.dSYM/
+*.xcarchive/
+*.app/
+*.dmg
+.DS_Store
+
+# Секреты и локальные параметры
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.pem
+*.key
+*.keychain*
+*.mobileprovision
+*.provisionprofile
+.local/
+Secrets.xcconfig
+
+# Захват, записи, временные прогоны и профилирование
+captures/
+recordings/
+audio-cache/
+private-fixtures/
+test-results/
+*.trace/
+*.log
+*.pcm
+*.wav
+*.m4a
+*.mp3
+*.mov
+*.mp4
+
+# Локальное окружение и журналы
+.agents/
+.codex/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+*.cer
+*.pfx
+*.aiff
+*.caf

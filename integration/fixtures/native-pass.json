@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "source": "finish",
+  "saved": true,
+  "binding": {
+    "project": {
+      "root": "/synthetic/project",
+      "worktree": "tree-a",
+      "target": "fixture",
+      "build": "abcdef0123456789abcdef0123456789",
+      "phase": "04"
+    },
+    "run": "run-01",
+    "ticket": "ticket-02",
+    "id": "toggle",
+    "executor": "computer_use",
+    "owner": "native-01",
+    "job": null,
+    "expectsText": true
+  },
+  "proof": {
+    "before": "observation-1",
+    "after": "observation-2",
+    "independent": true,
+    "effectVerified": true,
+    "idle": true,
+    "focusLost": false,
+    "panelLost": false,
+    "unexpectedVoice": false
+  },
+  "summary": {
+    "run": "run-01",
+    "target": "fixture",
+    "build": "abcdef012345",
+    "phase": "04",
+    "active": null,
+    "results": {
+      "toggle": "PASS"
+    },
+    "observations": {
+      "toggle": {
+        "product": "PASS",
+        "execution": "computer_use"
+      }
+    },
+    "outcome": {
+      "run": "run-01",
+      "ticket": "ticket-02",
+      "id": "toggle",
+      "job": null,
+      "channel": "computer_use",
+      "method": null,
+      "execution": "computer_use",
+      "product": "PASS",
+      "recorded": true,
+      "needs_reconciliation": false,
+      "stop_requested": false,
+      "delivered": null,
+      "expected_found": null,
+      "stopped": null,
+      "working_ms": 0,
+      "reserved_seconds": 0
+    }
+  }
+}

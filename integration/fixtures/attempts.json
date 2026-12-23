@@ -1,0 +1,66 @@
+{
+  "skydive": {
+    "project": {
+      "root": "/synthetic/project",
+      "worktree": "tree-a",
+      "target": "fixture",
+      "build": "abcdef0123456789abcdef0123456789",
+      "phase": "04"
+    },
+    "run": "run-01",
+    "ticket": "ticket-01",
+    "id": "toggle",
+    "executor": "skydive",
+    "owner": "owner-01",
+    "job": "job-01",
+    "expectsText": true
+  },
+  "native": {
+    "project": {
+      "root": "/synthetic/project",
+      "worktree": "tree-a",
+      "target": "fixture",
+      "build": "abcdef0123456789abcdef0123456789",
+      "phase": "04"
+    },
+    "run": "run-01",
+    "ticket": "ticket-02",
+    "id": "toggle",
+    "executor": "computer_use",
+    "owner": "native-01",
+    "job": null,
+    "expectsText": true
+  },
+  "analytics": {
+    "project": {
+      "root": "/synthetic/project",
+      "worktree": "tree-a",
+      "target": "fixture",
+      "build": "abcdef0123456789abcdef0123456789",
+      "phase": "04"
+    },
+    "run": "run-01",
+    "ticket": "ticket-03",
+    "id": "platforms",
+    "executor": "skydive",
+    "owner": "owner-01",
+    "job": "job-03",
+    "expectsText": true
+  },
+  "timeout": {
+    "project": {
+      "root": "/synthetic/project",
+      "worktree": "tree-a",
+      "target": "fixture",
+      "build": "abcdef0123456789abcdef0123456789",
+      "phase": "04"
+    },
+    "run": "run-01",
+    "ticket": "ticket-04",
+    "id": "toggle",
+    "executor": "skydive",
+    "owner": "owner-01",
+    "job": "job-04",
+    "expectsText": true
+  }
+}

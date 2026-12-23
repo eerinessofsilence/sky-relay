@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "source": "finish",
+  "saved": true,
+  "binding": {
+    "project": {
+      "root": "/synthetic/project",
+      "worktree": "tree-a",
+      "target": "fixture",
+      "build": "abcdef0123456789abcdef0123456789",
+      "phase": "04"
+    },
+    "run": "run-01",
+    "ticket": "ticket-03",
+    "id": "platforms",
+    "executor": "skydive",
+    "owner": "owner-01",
+    "job": "job-03",
+    "expectsText": true
+  },
+  "proof": {
+    "before": "de-390x844-linkedin-5",
+    "after": "de-390x844-linkedin-5",
+    "independent": true,
+    "effectVerified": false,
+    "idle": true,
+    "focusLost": false,
+    "panelLost": false,
+    "unexpectedVoice": false
+  },
+  "summary": {
+    "run": "run-01",
+    "target": "fixture",
+    "build": "abcdef012345",
+    "phase": "04",
+    "active": null,
+    "results": {
+      "platforms": "BLOCKED"
+    },
+    "observations": {
+      "platforms": {
+        "product": "BLOCKED",
+        "execution": "completed",
+        "executor": "skydive"
+      }
+    },
+    "outcome": {
+      "run": "run-01",
+      "ticket": "ticket-03",
+      "id": "platforms",
+      "job": "job-03",
+      "channel": "text",
+      "method": "text_button",
+      "execution": "completed",
+      "product": "BLOCKED",
+      "recorded": true,
+      "needs_reconciliation": false,
+      "stop_requested": false,
+      "delivered": true,
+      "expected_found": false,
+      "stopped": null,
+      "working_ms": 5200,
+      "reserved_seconds": 15
+    }
+  }
+}

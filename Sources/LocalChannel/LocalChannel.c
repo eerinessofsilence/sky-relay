@@ -1,0 +1,94 @@
+#include "LocalChannel.h"
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <sys/file.h>
+#include <libproc.h>
+#include <poll.h>
+#include <unistd.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include <time.h>
+
+// Только процессы того же пользователя из того же исполняемого файла.
+static int trusted(int fd) {
+    uid_t uid; gid_t gid;
+    pid_t pid = 0;
+    socklen_t length = sizeof(pid);
+    if (getpeereid(fd, &uid, &gid) || uid != geteuid() ||
+        getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) || pid <= 0) return 0;
+    char peer[PROC_PIDPATHINFO_MAXSIZE], self[PROC_PIDPATHINFO_MAXSIZE];
+    return proc_pidpath(pid, peer, sizeof(peer)) > 0 &&
+           proc_pidpath(getpid(), self, sizeof(self)) > 0 && strcmp(peer, self) == 0;
+}
+
+static int setup(int fd) {
+    struct timeval wait = { .tv_sec = 3 };
+    int yes = 1;
+    if (fd < 0) return -1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) ||
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait)) ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int channel(const char *path, int server) {
+    struct sockaddr_un address = { .sun_len = sizeof(address), .sun_family = AF_UNIX };
+    if (strlcpy(address.sun_path, path, sizeof(address.sun_path)) >= sizeof(address.sun_path)) return -1;
+    int fd = setup(socket(AF_UNIX, SOCK_STREAM, 0));
+    if (fd < 0) return -1;
+    struct sockaddr *addr = (struct sockaddr *)&address;
+    if (server) {
+        // Удаление оставшегося после аварии сокета разрешено только владельцу блокировки.
+        struct stat old;
+        if (!lstat(path, &old) && (!S_ISSOCK(old.st_mode) || old.st_uid != geteuid() || unlink(path))) goto failed;
+        if (bind(fd, addr, sizeof(address)) || chmod(path, 0600) || listen(fd, 4) ||
+            fcntl(fd, F_SETFL, O_NONBLOCK)) goto failed;
+    } else if (connect(fd, addr, sizeof(address)) || !trusted(fd)) goto failed;
+    return fd;
+failed:
+    close(fd);
+    return -1;
+}
+
+int sv_listen(const char *path) { return channel(path, 1); }
+int sv_connect(const char *path) { return channel(path, 0); }
+int sv_accept(int listener) {
+    int fd = setup(accept(listener, NULL, NULL));
+    if (fd < 0) return -1;
+    if (fcntl(fd, F_SETFL, 0) || !trusted(fd)) { close(fd); return -1; }
+    return fd;
+}
+
+int sv_send(int fd, const void *bytes, int length) {
+    uint32_t size = htonl(length);
+    if (length <= 0 || length > 2048 || send(fd, &size, sizeof(size), 0) != sizeof(size)) return -1;
+    return send(fd, bytes, length, 0) == length ? 0 : -1;
+}
+
+int sv_receive(int fd, void *bytes, int capacity) {
+    uint32_t size;
+    if (recv(fd, &size, sizeof(size), MSG_WAITALL) != sizeof(size)) return -1;
+    size = ntohl(size);
+    if (!size || size > capacity || recv(fd, bytes, size, MSG_WAITALL) != size) return -1;
+    return (int)size;
+}
+
+int sv_input(void *bytes, int capacity) {
+    struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+    int count = 0;
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 500000000;
+    while (count < capacity) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (now >= deadline || poll(&input, 1, (int)((deadline - now) / 1000000)) <= 0) return -1;
+        ssize_t n = read(STDIN_FILENO, (char *)bytes + count, capacity - count);
+        if (!n) return count;
+        if (n < 0) return -1;
+        count += (int)n;
+    }
+    return -1;
+}

@@ -1,0 +1,13 @@
+// Схема соединения в доверенном процессе, вне CLI. Выполнять на MainActor.
+// Создать один раз. Не создавать отдельный процесс на каждую фразу.
+let events = EventAdapter(deliver: desk.accept)
+
+// Эти данные предоставляет штатный координатор. Не брать их из OCR или stdin.
+// Ветка QA вызывается только после успешного сохранения текущего finish.
+let soundResult = events.finished(finishProjection, expected: reservedAttempt, admission: boundAdmission)
+
+// Отдельная точка наблюдения, только при запрошенной фазе и записанном состоянии.
+let phaseSound = events.phase(phaseProjection, expected: originalRequirements)
+
+// Оба результата описывают доставку в локальный плеер.
+// Не переносить их в решение QA или фазы. Не повторять при ошибке.

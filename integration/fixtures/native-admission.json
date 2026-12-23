@@ -1,0 +1,18 @@
+{
+  "run": "run-01",
+  "ticket": "ticket-02",
+  "at": 1100,
+  "quota": null,
+  "skydiveOnly": false,
+  "ready": true,
+  "prepared": true,
+  "exclusive": true,
+  "conversationActive": false,
+  "alreadyProved": false,
+  "unresolvedAttempt": false,
+  "handedOff": false,
+  "panelReady": false,
+  "editorEmpty": false,
+  "stableFocus": false,
+  "microphoneOff": true
+}

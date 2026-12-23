@@ -1,0 +1,34 @@
+{
+  "run": "run-01",
+  "ticket": "ticket-01",
+  "at": 1000,
+  "quota": {
+    "limitId": "codex",
+    "checkedAt": 971,
+    "ordinaryUsageAllowed": true,
+    "spendControlReached": false,
+    "primary": {
+      "usedPercent": 70,
+      "resetsAt": 2000,
+      "windowDurationMins": 300
+    },
+    "secondaryApplies": true,
+    "secondary": {
+      "usedPercent": 15,
+      "resetsAt": 2000,
+      "windowDurationMins": 10080
+    }
+  },
+  "skydiveOnly": false,
+  "ready": true,
+  "prepared": true,
+  "exclusive": true,
+  "conversationActive": false,
+  "alreadyProved": false,
+  "unresolvedAttempt": false,
+  "handedOff": false,
+  "panelReady": true,
+  "editorEmpty": true,
+  "stableFocus": true,
+  "microphoneOff": true
+}

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "project": {
+    "root": "/synthetic/project",
+    "worktree": "tree-a",
+    "target": "fixture",
+    "build": "abcdef0123456789abcdef0123456789",
+    "phase": "04"
+  },
+  "requested": true,
+  "saved": true,
+  "planApproved": true,
+  "planChecked": true,
+  "executionChecked": true,
+  "uiHint": true,
+  "uiSpecApproved": true,
+  "uiVerified": true,
+  "branchChecked": true,
+  "commitsRecorded": true,
+  "summariesChecked": true,
+  "workersSucceeded": true,
+  "allTestsPassed": true,
+  "independentVerification": true,
+  "humanUAT": "accepted",
+  "confirmedByGSD": true
+}
