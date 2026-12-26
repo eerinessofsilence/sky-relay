@@ -37,41 +37,64 @@ package struct ReviewedText: Sendable, CustomStringConvertible, CustomDebugStrin
     }
 
     // На разных версиях Vision один и тот же короткий текст может иметь
-    // слабую оценку на исходной сетке пикселей. Перерисовка даёт ещё одно
-    // чтение, но никогда не меняет исходный текст и не снижает порог 0,8.
+    // слабую оценку на исходной сетке пикселей. Два сильных чтения могут
+    // разрешить путаницу алфавитов. При конфликте сильных чтений отказываем.
     static func confirmSingle(_ image: CGImage, line: Line, maxUnits: Int,
                               read: (CGImage) throws -> [Line] = { try VisionOCR.read($0, correction: false) }) throws -> String {
         var agreements = 0
-        let needed = line.confidence >= 0.5 ? 1 : 2
-        for variant in 0..<4 {
+        var confirmed: String?
+        var needsPair = line.confidence < 0.5
+        for variant in 0..<5 {
             let frame: CGImage?
             switch variant {
             case 0: frame = image
-            case 1: frame = strengthen(image)
-            default: frame = resize(image, scale: variant == 2 ? 1.5 : 2)
+            case 1: frame = resize(image, scale: 1.5, border: 16)
+            case 2: frame = strengthen(image)
+            case 3: frame = resize(image, scale: 1, border: 12, binary: true)
+            default: frame = resize(image, scale: 2)
             }
             guard let frame else { continue }
             let retry = try read(frame)
             let raw = retry.map(\.text).joined(separator: " ")
             guard !Privacy.suspect(raw) else { throw Status.sensitive }
             guard !retry.isEmpty else { continue }
-            guard retry.count == 1, raw == line.text else { throw Status.uncertain }
+            guard retry.count == 1 else { throw Status.uncertain }
+            if raw != line.text {
+                guard sameGlyphs(line.text, raw) else { throw Status.uncertain }
+                needsPair = true
+            }
             if case .success(let value) = ReplyReader.evaluate(retry, maxLines: 1, maxUnits: maxUnits) {
+                if let confirmed, confirmed != value { throw Status.uncertain }
+                confirmed = value
                 agreements += 1
-                if agreements == needed { return value }
+                if !needsPair || agreements == 2 { return value }
             }
         }
         throw Status.uncertain
     }
 
-    private static func resize(_ image: CGImage, scale: Double) -> CGImage? {
-        let w = Int(Double(image.width)*scale), h = Int(Double(image.height)*scale)
+    // Только визуально одинаковые буквы латиницы и кириллицы. Сравнение
+    // не подставляет буквы в результат и не исправляет слова по словарю.
+    private static func sameGlyphs(_ left: String, _ right: String) -> Bool {
+        guard canCorrect(left, to: right) else { return false }
+        let latin = Dictionary(uniqueKeysWithValues: zip("асеорхАВЕКМНОРСТХ", "aceopxABEKMHOPCTX"))
+        return zip(left, right).allSatisfy { (latin[$0] ?? $0) == (latin[$1] ?? $1) }
+    }
+
+    private static func resize(_ image: CGImage, scale: Double, border: Int = 0, binary: Bool = false) -> CGImage? {
+        let w = Int(Double(image.width)*scale) + 2*border, h = Int(Double(image.height)*scale) + 2*border
         guard w*h <= 2_000_000, w <= 8192, h <= 8192,
               let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                   bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
                   bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: w, height: h))
         context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        context.draw(image, in: CGRect(x: border, y: border, width: w-2*border, height: h-2*border))
+        if binary, let data = context.data {
+            let pixels = data.assumingMemoryBound(to: UInt8.self)
+            for i in 0..<(w*h) { pixels[i] = pixels[i] < 128 ? 0 : 255 }
+        }
         return context.makeImage()
     }
 

@@ -140,7 +140,7 @@ package struct Caption: Sendable {
     private let cropWidth: Int
 }
 
-private struct Panel {
+struct Panel {
     let area: CGRect
     let textLeft: CGFloat
     let crop: CGImage
@@ -150,7 +150,7 @@ private struct Panel {
 
 /// Выделяем связанные области по прозрачности. Фон может быть любого цвета.
 /// В памяти остаются только нормализованные буквы выбранной реплики и отпечатки.
-private struct Overlay {
+struct Overlay {
     typealias Problem = Caption.Problem
     let w: Int, h: Int
     private let context: CGContext

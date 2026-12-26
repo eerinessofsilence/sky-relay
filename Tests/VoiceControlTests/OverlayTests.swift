@@ -1,6 +1,6 @@
 import AppKit
 import Testing
-import ReplyRecognition
+@testable import ReplyRecognition
 @testable import SkydiveVoice
 
 @Suite(.serialized) @MainActor struct OverlayTests {
@@ -87,8 +87,27 @@ import ReplyRecognition
 
     @Test func simultaneousRussianColumn() async throws {
         for (i, label) in column.enumerated() {
-            let single = try? await read(layer([label]))
-            #expect(single?.reply.text == label.lines.first, "index \(i)")
+            let image = try layer([label])
+            do {
+                let single = try await read(image)
+                #expect(single.reply.text == label.lines.first, "index \(i)")
+            } catch {
+                // Только синтетическая картинка из этого теста. Диагностика
+                // позволяет отличить сбой сегментации от расхождений Vision.
+                let details = try await Task.detached {
+                    var rejected = [CGRect]()
+                    let panels = try Overlay(image, scale: 2).panels(isolateEdges: false, rejected: &rejected)
+                    var summary = "panels=\(panels.count), rejected=\(rejected.count)"
+                    if let crop = panels.first?.crop, let region = ReplyRegion(crop) {
+                        for mode in [true, false] {
+                            let lines = try VisionOCR.read(region.image, correction: mode)
+                            summary += " correction=\(mode) \(lines.map { ($0.text, $0.confidence) })"
+                        }
+                    }
+                    return summary
+                }.value
+                Issue.record("index \(i), \(error), \(details)")
+            }
         }
         let first = try await read(layer([column[0]]))
         let image = try layer(column)

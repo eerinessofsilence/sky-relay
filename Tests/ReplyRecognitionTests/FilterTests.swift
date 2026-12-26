@@ -128,3 +128,41 @@ extension FilterTests {
         }
     }
 }
+
+extension FilterTests {
+    @Test func weakGlyphNeedsTwoConsistentReadings() throws {
+        let image = try Scene(scale: 1).render("Лес шумит")
+        let weak = line("Леc шумит", confidence: 0.5) // латинская c
+        var calls = 0
+        let actual = try ReviewedText.confirmSingle(image, line: weak, maxUnits: 100) { _ in
+            calls += 1
+            return [line("Лес шумит")]
+        }
+        #expect(actual == "Лес шумит" && calls == 2)
+        for alternate in ["Вес шумит", "Лес шумел", "Лес шумит!", "Лес шумит 5", "Лес не шумит"] {
+            #expect(throws: Status.uncertain) {
+                try ReviewedText.confirmSingle(image, line: weak, maxUnits: 100) { _ in [line(alternate)] }
+            }
+        }
+        calls = 0
+        #expect(throws: Status.uncertain) {
+            try ReviewedText.confirmSingle(image, line: weak, maxUnits: 100) { _ in
+                calls += 1
+                return [line(calls == 1 ? "Лес шумит" : weak.text)]
+            }
+        }
+    }
+
+    @Test func faintGlyphsGetIndependentContrastCheck() throws {
+        let image = try Scene(scale: 1).render("Тихий вечер")
+        let weak = line("Тихий вечер", confidence: 0.4)
+        var calls = 0
+        let value = try ReviewedText.confirmSingle(image, line: weak, maxUnits: 100) { retry in
+            calls += 1
+            if calls == 1 { return [weak] }
+            if retry.width == image.width || retry.width == image.width*2 { return [] }
+            return [line(weak.text)]
+        }
+        #expect(value == weak.text && calls >= 3)
+    }
+}
