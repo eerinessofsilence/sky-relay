@@ -108,6 +108,7 @@ import ReplyRecognition
         })
         let a = try await Task.detached { try Caption.column(image: image) }.value
         let b = try await Task.detached { try Caption.column(image: moved, cache: a) }.value
+        try #require(a.count == 3 && b.count == 3)
         #expect(b.map(\.reusedOCR) == [true, true, true])
         let queue = CaptionQueue()
         #expect(queue.observe(a, at: .zero) == nil)
@@ -410,6 +411,7 @@ extension OverlayTests {
     @Test func initialFrameAndLatestPolicy() async throws {
         let image = try layer(column)
         let c = try await Task.detached { try Caption.column(image: image) }.value
+        try #require(c.count == 3)
         let q = CaptionQueue(newOnly: true)
         #expect(q.observe([c[0]], at: .zero) == nil)
         #expect(q.observe([c[0]], at: .seconds(1)) == nil)
@@ -431,6 +433,7 @@ extension OverlayTests {
         let other = try layer(labels)
         let a = try await Task.detached { try Caption.column(image: image) }.value
         let b = try await Task.detached { try Caption.column(image: other, previous: a) }.value
+        try #require(a.count == 3 && b.count == 3)
         #expect(b[1].reusedOCR && b[2].reusedOCR)
         #expect(a[1].samePanel(as: b[1]) && !a[0].samePanel(as: b[0]))
         #expect(!a[1].withoutPixels().samePanel(as: b[1]))

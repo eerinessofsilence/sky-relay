@@ -20,22 +20,10 @@ package struct ReviewedText: Sendable, CustomStringConvertible, CustomDebugStrin
             observe(original)
             guard !Privacy.suspect(original) else { throw Status.sensitive }
             guard original.utf16.count <= maxUnits else { throw Status.uncertain }
-            if lines.count == 1, (0.5..<0.8).contains(lines[0].confidence),
+            if lines.count == 1, lines[0].confidence < 0.8,
                lines[0].box.minX > 0, lines[0].box.minY > 0,
                lines[0].box.maxX < 1, lines[0].box.maxY < 1 {
-                let retry = try VisionOCR.read(region.image, correction: false)
-                let reading = ReplyReader.evaluate(retry, maxLines: 1, maxUnits: maxUnits)
-                if case .failure(.uncertain) = reading, retry.count == 1,
-                   retry[0].text == original {
-                    // Подтверждаем весь ответ на усиленных штрихах без
-                    // подстановок. Любое расхождение оставляем пользователю.
-                    guard let bold = Self.strengthen(region.image) else { throw Status.uncertain }
-                    let strong = try VisionOCR.read(bold, correction: false)
-                    value = try ReplyReader.evaluate(strong, maxLines: 1, maxUnits: maxUnits).get()
-                } else {
-                    value = try reading.get()
-                }
-                guard value == original else { throw Status.uncertain }
+                value = try Self.confirmSingle(region.image, line: lines[0], maxUnits: maxUnits)
             } else {
                 let retry = try Self.recheckRows(region.image, lines: lines, maxLines: maxLines)
                 value = try ReplyReader.evaluate(retry, maxLines: maxLines, maxUnits: maxUnits).get()
@@ -46,6 +34,45 @@ package struct ReviewedText: Sendable, CustomStringConvertible, CustomDebugStrin
                 "слушаю", "недельный лимит", "осталось лимита"].contains(where: lower.hasPrefix)
         else { throw Status.unsafeRegion }
         text = value
+    }
+
+    // На разных версиях Vision один и тот же короткий текст может иметь
+    // слабую оценку на исходной сетке пикселей. Перерисовка даёт ещё одно
+    // чтение, но никогда не меняет исходный текст и не снижает порог 0,8.
+    static func confirmSingle(_ image: CGImage, line: Line, maxUnits: Int,
+                              read: (CGImage) throws -> [Line] = { try VisionOCR.read($0, correction: false) }) throws -> String {
+        var agreements = 0
+        let needed = line.confidence >= 0.5 ? 1 : 2
+        for variant in 0..<4 {
+            let frame: CGImage?
+            switch variant {
+            case 0: frame = image
+            case 1: frame = strengthen(image)
+            default: frame = resize(image, scale: variant == 2 ? 1.5 : 2)
+            }
+            guard let frame else { continue }
+            let retry = try read(frame)
+            let raw = retry.map(\.text).joined(separator: " ")
+            guard !Privacy.suspect(raw) else { throw Status.sensitive }
+            guard !retry.isEmpty else { continue }
+            guard retry.count == 1, raw == line.text else { throw Status.uncertain }
+            if case .success(let value) = ReplyReader.evaluate(retry, maxLines: 1, maxUnits: maxUnits) {
+                agreements += 1
+                if agreements == needed { return value }
+            }
+        }
+        throw Status.uncertain
+    }
+
+    private static func resize(_ image: CGImage, scale: Double) -> CGImage? {
+        let w = Int(Double(image.width)*scale), h = Int(Double(image.height)*scale)
+        guard w*h <= 2_000_000, w <= 8192, h <= 8192,
+              let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                  bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return context.makeImage()
     }
 
     private static func strengthen(_ image: CGImage) -> CGImage? {

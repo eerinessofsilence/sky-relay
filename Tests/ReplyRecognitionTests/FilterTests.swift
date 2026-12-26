@@ -104,3 +104,27 @@ extension FilterTests {
         #expect(ReviewedText.agreeOnMeaning(["это не 5 минут", "это не 5 минут."]))
     }
 }
+
+extension FilterTests {
+    @Test func weakLineRequiresStrongAgreement() throws {
+        let image = try Scene(scale: 1).render("Не 5 минут")
+        let weak = line("Не 5 минут", confidence: 0.4)
+        var calls = 0
+        let text = try ReviewedText.confirmSingle(image, line: weak, maxUnits: 100) { _ in
+            calls += 1
+            return [calls == 1 ? weak : line("Не 5 минут")]
+        }
+        #expect(calls == 3 && text == weak.text)
+        for conflict in ["Не 6 минут", "5 минут", "Не 5 минут."] {
+            #expect(throws: Status.uncertain) {
+                try ReviewedText.confirmSingle(image, line: weak, maxUnits: 100) { _ in [line(conflict)] }
+            }
+        }
+        #expect(throws: Status.uncertain) {
+            try ReviewedText.confirmSingle(image, line: weak, maxUnits: 100) { _ in [weak] }
+        }
+        #expect(throws: Status.sensitive) {
+            try ReviewedText.confirmSingle(image, line: weak, maxUnits: 100) { _ in [line("Пароль")] }
+        }
+    }
+}

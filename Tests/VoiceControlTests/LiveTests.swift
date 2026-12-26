@@ -682,6 +682,8 @@ extension AutoVoiceTests {
             try images.map { try Caption.column(image: $0) }
         }.value
         let texts = ["Кот спит", "Пёс бежит", "Лес шумит", "Кот спит", "Кот спит"]
+        try #require(frames.map { $0.map(\.reply.text) } ==
+                     [Array(texts.prefix(3)), Array(texts.prefix(4)), [], [texts[0]]])
         let start = ContinuousClock.now
         var sent = 0, tick = 0
         var hidden: ContinuousClock.Instant?
@@ -727,6 +729,7 @@ extension AutoVoiceTests {
         let scene = OverlayTests()
         let image = try scene.layer(scene.column)
         let column = try await Task.detached { try Caption.column(image: image) }.value
+        try #require(column.map(\.reply.text) == scene.column.flatMap(\.lines))
         let start = ContinuousClock.now
         var reservations = 0
         try #require(d.beginReview())
@@ -797,6 +800,7 @@ extension AutoVoiceTests {
         let scene = OverlayTests()
         let image = try scene.layer(scene.column)
         let column = try await Task.detached { try Caption.column(image: image) }.value
+        try #require(column.map(\.reply.text) == scene.column.flatMap(\.lines))
         try #require(d.beginReview())
         let id = d.workflowID
         var passes = 0
