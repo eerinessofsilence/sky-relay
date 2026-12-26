@@ -7,7 +7,7 @@ package struct ReviewedText: Sendable, CustomStringConvertible, CustomDebugStrin
     package var description: String { "Текст скрыт" }
     package var debugDescription: String { description }
 
-    package init(crop: CGImage, maxLines: Int = 3, maxUnits: Int = 280) throws {
+    package init(crop: CGImage, maxLines: Int = 3, maxUnits: Int = 280, observe: (String) -> Void = { _ in }) throws {
         guard !Thread.isMainThread, crop.width > 15, crop.height > 15,
               crop.width * crop.height <= 2_000_000,
               let region = ReplyRegion(crop), !region.blank else { throw Status.unsafeRegion }
@@ -17,6 +17,7 @@ package struct ReviewedText: Sendable, CustomStringConvertible, CustomDebugStrin
             value = try ReplyReader.evaluate(lines, maxLines: maxLines, maxUnits: maxUnits).get()
         } catch Status.uncertain {
             let original = lines.sorted { $0.box.maxY > $1.box.maxY }.map(\.text).joined(separator: " ")
+            observe(original)
             guard !Privacy.suspect(original) else { throw Status.sensitive }
             guard original.utf16.count <= maxUnits else { throw Status.uncertain }
             if lines.count == 1, (0.5..<0.8).contains(lines[0].confidence),
@@ -92,6 +93,8 @@ package struct ReviewedText: Sendable, CustomStringConvertible, CustomDebugStrin
                 let combined = index == 0 ? new.text + " " + pair[1].text : pair[0].text + " " + new.text
                 // Исправление слабой строки допускается по совпадению двух
                 // сильных чтений. Числа и отрицания нельзя менять по догадке.
+                guard Self.agreeOnMeaning([pair.map(\.text).joined(separator: " "), combined, context].compactMap { $0 })
+                else { throw Status.uncertain }
                 if new.text == line.text || (context == combined && Self.canCorrect(line.text, to: new.text)) {
                     return Line(text: new.text, confidence: new.confidence, box: box)
                 }
@@ -100,13 +103,20 @@ package struct ReviewedText: Sendable, CustomStringConvertible, CustomDebugStrin
         }
     }
 
-    static func canCorrect(_ old: String, to new: String) -> Bool {
-        let words = ["не", "нет", "ни", "без", "никогда", "no", "not", "never", "without"]
+    static func agreeOnMeaning(_ alternatives: [String]) -> Bool {
+        let words = ["не", "нет", "ни", "без", "никогда", "no", "not", "never", "without", "cannot", "nobody", "nothing", "нигде", "никто", "ничего", "нельзя"]
         func protected(_ text: String) -> [String] {
-            text.lowercased().split { !$0.isLetter && !$0.isNumber }
-                .map(String.init).filter { words.contains($0) || $0.contains(where: \.isNumber) }
+            let normalized = text.lowercased().replacingOccurrences(of: "’", with: "'")
+            let tokens = normalized.split { !$0.isLetter && !$0.isNumber && $0 != "'" }
+            return tokens.map(String.init).filter {
+                words.contains($0) || $0.hasSuffix("n't") || $0.contains(where: \.isNumber)
+            }
         }
-        return old.count == new.count && protected(old) == protected(new) &&
+        return Set(alternatives.map(protected)).count <= 1
+    }
+
+    static func canCorrect(_ old: String, to new: String) -> Bool {
+        return old.count == new.count && agreeOnMeaning([old, new]) &&
             old.filter { !$0.isLetter } == new.filter { !$0.isLetter }
     }
 

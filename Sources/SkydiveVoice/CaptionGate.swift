@@ -90,12 +90,15 @@ struct CaptionGate {
             guard text.components(separatedBy: open).count == text.components(separatedBy: close).count
             else { return nil }
         }
+        guard text.filter({ $0 == "\"" }).count.isMultiple(of: 2) else { return nil }
         if ".!?".contains(last) {
             return text.count <= 80 ? .milliseconds(350) : .milliseconds(420)
         }
         guard last.isLetter || last.isNumber || "%)]»”\"".contains(last),
               let tail = text.split(separator: " ").last,
               !unfinished.contains(tail.lowercased()) else { return nil }
-        return .milliseconds(720)
+        let finishedQuote = "»”\"".contains(last) && text.dropLast().last.map { ".!?".contains($0) } == true
+        if finishedQuote { return .milliseconds(460) }
+        return text.count > 80 ? .milliseconds(640) : .milliseconds(720)
     }
 }

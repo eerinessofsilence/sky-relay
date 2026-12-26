@@ -8,6 +8,20 @@ help() {
   cat <<'HELP'
 skydive --check       Проверить плашку Skydive локально, до 30 с, без отправки
 skydive --on          Озвучивать видимые и новые ответы через ElevenLabs до --off
+skydive --new-only    Включить, пропустив уже видимые ответы
+skydive --queue sequential|latest   Очередь или только последний ответ
+skydive --output headphones|any     Наушники или любой начальный выход
+skydive --skip        Пропустить звучащую реплику
+skydive --cache-clear Очистить кэш и повтор
+skydive --voices      Голоса и параметры без полных ID
+skydive --volume-ru 35 | --volume-en 40   Громкость для языка
+skydive --speed-ru 1.15 | --speed-en 1.05 Темп для языка
+skydive --doctor      Проверить настройки без захвата и отправки
+skydive --version     Версия локальной сборки
+skydive --watch       Показывать изменения состояния до Ctrl+C
+skydive --stats --json   Статистика текущего процесса в JSON
+skydive --hotkeys on|off|status     ⌃⌥⌘ P / N / R / S
+skydive --codex on|off|status       Локальный сигнал завершения хода Codex
 skydive --once        Озвучить один ответ через ElevenLabs и остановиться
 skydive --limit 120   Месячный лимит символов от 1 до 150000
 skydive --off         Остановить захват и звук (также --stop)
@@ -35,18 +49,23 @@ case "${1:-}" in
     case "$2" in ""|*[!0-9]*|0*) exit 64 ;; esac
     [ "$2" -le 150000 ] || exit 64
     cmd="limit-$2" ;;
-  --speed)
+  --speed|--speed-ru|--speed-en)
     [ "$#" -eq 2 ] || exit 64
     case "$2" in 0.[5-9]|0.[5-9][0-9]|1|1.[0-9]|1.[0-9][0-9]|2|2.0|2.00) ;; *) exit 64 ;; esac
-    cmd="speed-$2" ;;
-  --autostart)
+    cmd="${1#--}-$2" ;;
+  --stats)
+    case "$#:$*" in "1:--stats") cmd=stats ;; "2:--stats --json") cmd=stats-json ;; *) exit 64 ;; esac ;;
+  --output|--queue)
     [ "$#" -eq 2 ] || exit 64
-    case "$2" in on|off|status) cmd="autostart-$2" ;; *) exit 64 ;; esac ;;
-  --volume)
+    case "$1-$2" in --output-headphones|--output-any|--queue-sequential|--queue-latest) cmd="${1#--}-$2" ;; *) exit 64 ;; esac ;;
+  --autostart|--hotkeys|--codex)
+    [ "$#" -eq 2 ] || exit 64
+    case "$2" in on|off|status) cmd="${1#--}-$2" ;; *) exit 64 ;; esac ;;
+  --volume|--volume-ru|--volume-en)
     case "${2:-}" in [0-9]|[1-9][0-9]|100) ;; *) help >&2; exit 64 ;; esac
     [ "$#" -eq 2 ] || exit 64
-    cmd="volume-$2" ;;
-  --on|--once|--off|--check|--access|--status|--stats|--pause|--resume|--usage|--stop|--replay|--quit)
+    cmd="${1#--}-$2" ;;
+  --on|--once|--off|--check|--access|--status|--new-only|--skip|--doctor|--version|--voices|--watch|--cache-clear|--pause|--resume|--usage|--stop|--replay|--quit)
     [ "$#" -eq 1 ] || exit 64
     cmd=${1#--}
     case "$cmd" in on) cmd=listen ;; off) cmd=stop ;; esac ;;
@@ -54,7 +73,7 @@ case "${1:-}" in
 esac
 if [ ! -x "$bin" ]; then echo "Нужна сборка Packaging/build-app.sh" >&2; exit 69; fi
 case "$cmd" in
-  check|listen|once|limit-*|access|volume-*|speed-*|stats|autostart-*|usage)
+  check|listen|once|new-only|limit-*|access|volume-*|speed-*|stats|stats-json|autostart-*|usage|doctor|voices|output-*|queue-*|hotkeys-on|codex-on)
     if ! "$bin" status >/dev/null; then
       open -g "$app"
       for attempt in 1 2 3 4 5 6 7 8 9 10; do

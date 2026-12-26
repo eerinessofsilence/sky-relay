@@ -36,7 +36,13 @@ static int setup(int fd) {
     return fd;
 }
 
-static int channel(const char *path, int server) {
+static int same_user(int fd) {
+    uid_t uid;
+    gid_t gid;
+    return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid();
+}
+
+static int channel(const char *path, int server, int turn_only) {
     struct sockaddr_un address = { .sun_len = sizeof(address), .sun_family = AF_UNIX };
     if (strlcpy(address.sun_path, path, sizeof(address.sun_path)) >= sizeof(address.sun_path)) return -1;
     int fd = setup(socket(AF_UNIX, SOCK_STREAM, 0));
@@ -48,21 +54,26 @@ static int channel(const char *path, int server) {
         if (!lstat(path, &old) && (!S_ISSOCK(old.st_mode) || old.st_uid != geteuid() || unlink(path))) goto failed;
         if (bind(fd, addr, sizeof(address)) || chmod(path, 0600) || listen(fd, 4) ||
             fcntl(fd, F_SETFL, O_NONBLOCK)) goto failed;
-    } else if (connect(fd, addr, sizeof(address)) || !trusted(fd)) goto failed;
+    } else if (connect(fd, addr, sizeof(address)) || !(turn_only ? same_user(fd) : trusted(fd))) goto failed;
     return fd;
 failed:
     close(fd);
     return -1;
 }
 
-int sv_listen(const char *path) { return channel(path, 1); }
-int sv_connect(const char *path) { return channel(path, 0); }
-int sv_accept(int listener) {
+int sv_listen(const char *path) { return channel(path, 1, 0); }
+int sv_connect(const char *path) { return channel(path, 0, 0); }
+// Второй сокет принимает только отпечаток Stop. Команды на нём не разбираются.
+int sv_connect_turn(const char *path) { return channel(path, 0, 1); }
+static int accept_peer(int listener, int turn_only) {
     int fd = setup(accept(listener, NULL, NULL));
     if (fd < 0) return -1;
-    if (fcntl(fd, F_SETFL, 0) || !trusted(fd)) { close(fd); return -1; }
+    if (fcntl(fd, F_SETFL, 0) || !(turn_only ? same_user(fd) : trusted(fd))) { close(fd); return -1; }
     return fd;
 }
+
+int sv_accept(int listener) { return accept_peer(listener, 0); }
+int sv_accept_turn(int listener) { return accept_peer(listener, 1); }
 
 int sv_send(int fd, const void *bytes, int length) {
     uint32_t size = htonl(length);

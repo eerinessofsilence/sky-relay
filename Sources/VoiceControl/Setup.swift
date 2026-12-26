@@ -14,7 +14,7 @@ extension CLI {
             return 1
         }
         defer { close(lock) }
-        let account = LiveAccount(player: MenuPlayer())
+        let account = LiveAccount(player: VoicePlayer())
         print("Ввод скрыт. При первой настройке нужны оба Voice ID и ключ. При обновлении Enter сохраняет текущее значение. Для отмены нажмите Ctrl+C.")
         do {
             try configure(current: account.profile, read: hiddenInput, save: account.save)

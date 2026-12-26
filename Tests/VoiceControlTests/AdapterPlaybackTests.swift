@@ -83,3 +83,39 @@ import Harness
         #expect(r.stream.started == 0)
     }
 }
+
+extension AdapterPlaybackTests {
+    @Test func crossedTicketsAndConflictingRedelivery() throws {
+        let r = try Rig()
+        defer { r.clean() }
+        func attempt(_ ticket: String) throws -> (Attempt, Admission) {
+            func bytes(_ fileName: String) throws -> Data {
+                Data(String(decoding: try file(fileName), as: UTF8.self)
+                    .replacingOccurrences(of: "ticket-01", with: ticket).utf8)
+            }
+            let attempts = try JSONDecoder().decode([String: Attempt].self, from: bytes("attempts"))
+            return (try #require(attempts["skydive"]), try JSONDecoder().decode(Admission.self, from: bytes("admission")))
+        }
+        let (first, gate) = try attempt("ticket-01")
+        let (second, other) = try attempt("ticket-02")
+        let desk = r.desk
+        desk.select(.harness)
+        let adapter = EventAdapter(deliver: desk.accept)
+        for (ticket, route) in [(first, gate), (second, other)] {
+            #expect(adapter.recorded(.started(ticket, route), run: "run-01") == .success(.started))
+            r.output.finish()
+        }
+        let finish = try file("skydive-pass")
+        #expect(adapter.finished(finish, expected: first, admission: gate) == .success(.passed))
+        r.output.finish()
+        #expect(desk.qaActive)
+        let conflict = Data(String(decoding: finish, as: UTF8.self).replacingOccurrences(of: "PASS", with: "FAIL").utf8)
+        let fresh = EventAdapter(deliver: desk.accept)
+        #expect(fresh.finished(conflict, expected: first, admission: gate) == .failure(.unavailable))
+        #expect(desk.qaActive && !desk.busy)
+        try desk.reconcileClosedQA(run: "run-01", ticket: "ticket-02")
+        #expect(!desk.qaActive && !desk.busy)
+        #expect(fresh.recorded(.started(second, other), run: "run-01") == .failure(.unavailable))
+        #expect(!desk.qaActive)
+    }
+}

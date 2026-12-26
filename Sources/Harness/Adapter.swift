@@ -11,12 +11,22 @@ package struct VerifiedNotice: Encodable {
     package let version: Int
     package let event: Phrase
     package let eventID: String
+    package let ticketKey: String?
     enum CodingKeys: String, CodingKey { case version, event, eventID = "event_id" }
+
+    package static func ticket(run: String, id: String) throws -> String {
+        guard !run.isEmpty, !id.isEmpty else { throw Rejection.identity }
+        let identity = try JSONEncoder().encode([run, id])
+        return SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+    }
 
     fileprivate init(_ event: Phrase, key: [String]) throws {
         version = 1
         self.event = event
-        let encoded = try JSONEncoder().encode(key + [event.rawValue])
+        let encoded = try JSONEncoder().encode(key)
+        if key.first == "finish" || (key.first == "recorded" && event == .started) {
+            ticketKey = try Self.ticket(run: key[1], id: key[2])
+        } else { ticketKey = nil }
         eventID = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
     }
 }

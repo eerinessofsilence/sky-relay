@@ -72,3 +72,12 @@ import Speech
         #expect(received == [.uat, .complete])
     }
 }
+
+extension PhaseTests {
+    @Test func auditTruncatedBuild() throws {
+        var report: PhaseReport = try load("phase-complete")
+        report.project.build = String(report.project.build.prefix(12))
+        let requirements = PhaseRequirements(project: report.project, ui: true, humanUAT: true, acceptedBuild: report.project.build)
+        #expect(throws: Rejection.identity) { try report.event(expected: requirements) }
+    }
+}

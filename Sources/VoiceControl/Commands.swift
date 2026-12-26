@@ -1,5 +1,6 @@
 import Foundation
 import LocalChannel
+import TurnSignal
 import Speech
 
 package enum LoginItemError: Error { case unconfirmed }
@@ -9,10 +10,41 @@ enum Command: Equatable, Sendable {
     case volume(Int), limit(Int), speed(Int)
     case stats, pause, resume, autostart(Bool?)
     case notify(Phrase, String)
+    case doctor, statsJSON, skip, voices, clearCache, newOnly, watch
+    case output(Bool), queue(Bool), hotkeys(Bool?), codex(Bool?)
+    case voiceSpeed(SpokenLanguage, Int), voiceVolume(SpokenLanguage, Int)
 
     init(_ name: String, input: Data) throws {
         guard input.isEmpty || name == "notify" else { throw SpeechError.denied }
+        for language in SpokenLanguage.allCases {
+            for property in ["speed", "volume"] {
+                let prefix = "\(property)-\(language.rawValue)-"
+                if name.hasPrefix(prefix) {
+                    let suffix = name.dropFirst(prefix.count)
+                    guard suffix.count <= 4 else { throw SpeechError.denied }
+                    switch try Command(property + "-" + suffix, input: Data()) {
+                    case let .speed(n): self = .voiceSpeed(language, n)
+                    case let .volume(n): self = .voiceVolume(language, n)
+                    default: throw SpeechError.denied
+                    }
+                    return
+                }
+            }
+        }
         switch name {
+        case "doctor": self = .doctor
+        case "watch": self = .watch
+        case "voices": self = .voices
+        case "skip": self = .skip
+        case "cache-clear": self = .clearCache
+        case "new-only": self = .newOnly
+        case "stats-json": self = .statsJSON
+        case "output-headphones", "output-any": self = .output(name.hasSuffix("headphones"))
+        case "queue-latest", "queue-sequential": self = .queue(name.hasSuffix("latest"))
+        case "hotkeys-on", "hotkeys-off", "hotkeys-status":
+            self = .hotkeys(name.hasSuffix("status") ? nil : name.hasSuffix("-on"))
+        case "codex-on", "codex-off", "codex-status":
+            self = .codex(name.hasSuffix("status") ? nil : name.hasSuffix("-on"))
         case "stats": self = .stats
         case "pause": self = .pause
         case "resume": self = .resume
@@ -78,9 +110,47 @@ enum Command: Equatable, Sendable {
 extension VoiceDesk {
     func execute(_ command: Command) throws -> String {
         switch command {
-        case .stats:
-            let session = live.flatMap { try? $0.usage() }.map { ["За сеанс · \($0.session) симв."] } ?? []
-            return (stats.summary + session + (live?.totals ?? [])).joined(separator: "\n")
+        case .stats, .usage, .statsJSON, .doctor:
+            return try report(command, usage: try? live?.usage())
+        case .watch:
+            return [activeLabel, reason?.rawValue, stage, diagnostic, recognition?.rawValue, latency,
+                    "стартов \(stats.starts) · POST \(stats.requests) · кэш \(stats.hits)"]
+                .compactMap { $0 }.joined(separator: " · ")
+        case .voices: return voices
+        case .skip:
+            guard continuous, busy, speech.sentAt != nil || speech.cacheHit else { throw SpeechError.denied }
+            speech.skip()
+            return "Звук пропущен · отправленный запрос учитывается"
+        case .clearCache:
+            cache = continuous ? CaptionAudioCache() : nil
+            speech.forgetReplay()
+            return "Кэш и повтор очищены"
+        case let .voiceSpeed(language, n), let .voiceVolume(language, n):
+            let field = command == .voiceSpeed(language, n) ? "speedPercent" : "volume"
+            defaults.set(n, forKey: field + "." + language.rawValue)
+            applySettings()
+            return voices
+        case let .output(headphones):
+            defaults.set(headphones, forKey: "headphonesOnly")
+            if automatic && (!routeReady() || waitingForOutput) { routeChanged?() }
+            return outputPolicy
+        case let .queue(latest):
+            defaults.set(latest, forKey: "latestOnly")
+            return queuePolicy
+        case let .codex(enabled):
+            if let enabled {
+                if enabled && mode == .off && !reviewing { select(.quiet) }
+                if !enabled && codexEnabled && mode == .quiet { stop() }
+                guard !enabled || mode == .quiet else { throw SpeechError.denied }
+                codexEnabled = enabled
+            }
+            return codexEnabled ? "Сигнал Codex включён" : "Сигнал Codex выключен"
+        case let .hotkeys(enabled):
+            if let enabled, enabled != hotkeysEnabled {
+                guard hotkeyToggle?(enabled) == true else { throw ControlError.hotkeys }
+                hotkeysEnabled = enabled
+            }
+            return hotkeysEnabled ? "Горячие клавиши включены" : "Горячие клавиши выключены"
         case .pause, .resume:
             try suspendReading(command == .pause)
             return suspended ? "Пауза · продолжить через skydive --resume" : "Автоозвучка включена"
@@ -91,14 +161,13 @@ extension VoiceDesk {
             guard let loginItem else { throw LoginItemError.unconfirmed }
             do { return try loginItem(enabled) } catch { throw LoginItemError.unconfirmed }
         case .status:
-            return [activeLabel, suspended ? "Пауза · захват приостановлен" : nil, reason?.rawValue, waitingForOutput ? "Жду наушники или прежний аудиовыход" : nil, diagnostic, latency,
+            return [activeLabel, stage, outputPolicy, queuePolicy, muteWarning, suspended ? "Пауза · захват приостановлен" : nil, reason?.rawValue, waitingForOutput ? "Жду наушники или прежний аудиовыход" : nil, diagnostic, latency,
                     permission.map { $0(false) ? "Доступ есть" : "Нет доступа к записи экрана" },
                     "Громкость \(volume)%", "Скорость \(Double(speed) / 100)×", automatic ? "Окно Skydive · " + (recognition?.rawValue ?? "") : reviewing ? "Проверка одного окна" : "Захват экрана выключен",
                     continuous ? "До skydive --off" : automatic ? "Осталось \(secondsLeft) с" : reading ? "Тестовые кадры активны" : "Нет источника",
                     limitWarning ? "Достигнуто 80% лимита" : nil,
                     libraryReady ? "Сигналы готовы" : nil,
                     qaActive ? "QA активен" : nil, liveActive ? "ElevenLabs" : "Синтез отключён"].compactMap { $0 }.joined(separator: " · ")
-        case .usage: return (["Тестовые символы"] + totals + (live?.configured == true ? ["ElevenLabs · символы"] + (live?.totals ?? []) : ["Реальные запросы · 0"])).joined(separator: "\n")
         case .access:
             guard let permission, mode == .off, !reviewing else { throw SpeechError.denied }
             return permission(true) ? "Доступ есть" : "Подтвердите доступ macOS и перезапустите сервис"
@@ -106,12 +175,17 @@ extension VoiceDesk {
             guard mode == .off, !reviewing, let live, let profile = live.profile else { throw SpeechError.denied }
             try live.configure(LiveProfile(nik: profile.nik.id, hope: profile.hope.id, monthly: n))
             return "Месячный лимит · \(n)"
-        case .check, .listen, .once:
+        case .check, .listen, .once, .newOnly:
             if command == .listen && continuous {
                 return suspended ? "Пауза · продолжить через skydive --resume" : "Автоозвучка уже включена · до skydive --off"
             }
             guard let startCaptions, !qaActive, mode == .off, !reviewing else { throw SpeechError.denied }
-            guard permission?(false) == true else { throw SpeechError.denied }
+            guard permission?(false) == true else { throw ControlError.permission }
+            if command != .check && live != nil {
+                guard live?.configured == true else { throw ControlError.profile }
+                guard SpokenLanguage.allCases.contains(where: { setting("volume", $0) > 0 }) else { throw ControlError.muted }
+            }
+            newOnly = command == .newOnly
             try startCaptions(command == .check, command == .once)
             if command == .once { return "Один ответ · до 30 секунд" }
             return command == .check ? "Локальная проверка без отправки" : "Автоозвучка · до skydive --off"
@@ -120,9 +194,11 @@ extension VoiceDesk {
             stop()
             quit()
         case .replay:
-            guard canReplay else { throw SpeechError.denied }
+            guard canReplay, routeReady() else { throw SpeechError.denied }
             replay()
-        case let .volume(percent): setVolume(percent)
+        case let .volume(percent):
+            setVolume(percent)
+            if let muteWarning { return muteWarning }
         case .stop: stop()
         case .test: try testSound()
         case let .notify(event, id): try manualSignal(event, id: id)
@@ -151,6 +227,10 @@ package enum CLI {
             print("Команды: status, stats, usage, check, listen, pause, resume, speed-1.2, autostart-on/off/status, once, limit-1…150000, stop, replay, volume-0…100, access, quit, test, notify")
             return 64
         }
+        if name == "version" {
+            print("sky-relay " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"))
+            return 0
+        }
         var input = Data()
         if name == "notify" {
             var bytes = [UInt8](repeating: 0, count: 513)
@@ -159,6 +239,19 @@ package enum CLI {
             input = Data(bytes.prefix(Int(size)))
         }
         do {
+            if name == "watch" {
+                var last = ""
+                while true {
+                    let result = try call(name, directory: directory)
+                    guard result.hasPrefix("0 ") else { return 1 }
+                    if result != last {
+                        let line = Date.now.formatted(date: .omitted, time: .standard) + " " + result.dropFirst(2) + "\n"
+                        try FileHandle.standardOutput.write(contentsOf: Data(line.utf8))
+                        last = result
+                    }
+                    Thread.sleep(forTimeInterval: 0.25)
+                }
+            }
             let result = try call(name, input: input, directory: directory)
             print(String(result.dropFirst(2)))
             return result.hasPrefix("0 ") ? 0 : 1
@@ -185,6 +278,8 @@ package enum CLI {
 
 @MainActor package final class LocalServer {
     private let source: DispatchSourceRead
+    private let turns: DispatchSourceRead
+    private let turnPath: String
     private let lock: Int32
     private let path: String
     private var closed = false
@@ -206,7 +301,34 @@ package enum CLI {
         lock = try Self.acquireLock(in: directory)
         let listener = sv_listen(path)
         guard listener >= 0 else { close(lock); throw SpeechError.interrupted }
+        turnPath = directory.appendingPathComponent(TurnSignal.socketName).path
+        let events = sv_listen(turnPath)
+        guard events >= 0 else {
+            close(listener)
+            unlink(path)
+            close(lock)
+            throw SpeechError.interrupted
+        }
         source = DispatchSource.makeReadSource(fileDescriptor: listener, queue: .main)
+        turns = DispatchSource.makeReadSource(fileDescriptor: events, queue: .main)
+        turns.setCancelHandler { close(events) }
+        turns.setEventHandler { [weak desk] in
+            let client = sv_accept_turn(events)
+            guard client >= 0 else { return }
+            guard let desk, desk.codexEnabled else { close(client); return }
+            let generation = desk.workflowID
+            Task { @MainActor [weak self, weak desk] in
+                let digest = await Task.detached {
+                    defer { close(client) }
+                    let packet = receive(client)
+                    if packet != nil { _ = send(Data([1]), to: client) }
+                    return packet
+                }.value
+                guard let self, !self.closed, let desk, generation == desk.workflowID,
+                      let digest, digest.count == 32 else { return }
+                try? desk.turnEnded(digest)
+            }
+        }
         source.setCancelHandler { close(listener) }
         source.setEventHandler { [weak self, weak desk] in
             let fd = sv_accept(listener)
@@ -216,21 +338,26 @@ package enum CLI {
                 let packet = await Task.detached { receive(fd) }.value
                 guard let self, !self.closed, let desk, let packet else { return }
                 let result: String
-                do { result = try "0 " + desk.execute(Command(packet: packet)) }
+                do { result = try await "0 " + desk.executeAsync(Command(packet: packet)) }
+                catch let error as ControlError { result = "1 " + error.rawValue }
+                catch SpeechError.storage { result = "1 Журнал расходов недоступен" }
                 catch LoginItemError.unconfirmed {
                     result = "1 macOS не подтвердила изменение автозапуска. Проверьте «Объекты входа» и skydive --autostart status."
                 }
                 catch SpeechError.duplicate { result = "1 Повтор события" }
                 catch { result = "1 Команда отклонена" }
-                _ = send(Data(result.utf8), to: fd)
+                _ = await Task.detached { send(Data(result.utf8), to: fd) }.value
             }
         }
+        turns.resume()
         source.resume()
     }
 
     package func shutdown() {
         guard !closed else { return }
         closed = true
+        turns.cancel()
+        unlink(turnPath)
         source.cancel()
         unlink(path)
         close(lock)

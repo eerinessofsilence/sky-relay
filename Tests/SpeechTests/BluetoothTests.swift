@@ -5,6 +5,7 @@ import Testing
 /// Выход с задержкой 300 мс. Уведомление о фактическом проигрывании
 /// запаздывает относительно готовности узла принять новые сэмплы.
 @MainActor private final class DelayedSink: BufferedPlayer {
+    var recoveryBytes = 0
     var now = 0, tail = 0
     var gaps: [Int] = []
     var completions: [(Int, @MainActor @Sendable () -> Void)] = []
@@ -113,6 +114,70 @@ extension BluetoothTests {
         #expect(controller.busy)
         sink.drain()
         #expect(sink.samples == tail && controller.canReplay)
+        controller.stop()
+    }
+}
+
+extension BluetoothTests {
+    @Test func missingPlaybackCallbackExpires() async throws {
+        let f = try Fixture()
+        try await f.start()
+        f.wire.header()
+        f.wire.push(Data(count: 2400))
+        f.wire.end()
+        f.controller.suspendOutput()
+        f.time += .seconds(5)
+        f.controller.tick()
+        #expect(f.controller.busy)
+        f.controller.resumeOutput()
+        f.time += .seconds(5)
+        f.controller.tick()
+        #expect(!f.controller.busy && f.controller.error == .player)
+        #expect(f.wire.requests.count == 1)
+    }
+
+    @Test func skipWhileRequestFinishesInBackground() async throws {
+        let f = try Fixture()
+        let sink = DelayedSink()
+        let controller = SpeechController(transport: f.wire, keys: TestKey(), ledger: f.files.ledger,
+            player: sink, now: { f.time }, date: { instant }, settleInBackground: true)
+        try controller.activate(f.approval)
+        try await controller.speak(f.reply())
+        f.wire.header()
+        f.wire.push(Data(count: PCM.preroll + 2))
+        controller.skip()
+        #expect(controller.awaitingResponse && sink.completions.isEmpty)
+        let before = sink.samples.count
+        f.wire.push(Data(count: 4800))
+        f.wire.end()
+        f.wire.end()
+        for _ in 0..<100 where controller.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!controller.busy && !controller.canReplay && before == sink.samples.count)
+        #expect(f.wire.requests.count == 1)
+        #expect(try f.usage().unknown == 0)
+        #expect(try f.usage().reportedCost == 11)
+        controller.stop()
+    }
+
+    @Test func rewindConsumedButNotYetAudible() async throws {
+        let f = try Fixture()
+        let sink = DelayedSink()
+        sink.recoveryBytes = 4800
+        let controller = SpeechController(transport: f.wire, keys: TestKey(), ledger: f.files.ledger,
+            player: sink, now: { f.time }, date: { instant })
+        try controller.activate(f.approval)
+        try await controller.speak(f.reply())
+        let sound = Data((0..<48000).map { UInt8($0 % 251) })
+        f.wire.header()
+        f.wire.push(sound)
+        f.wire.end()
+        sink.completions.removeFirst().1()
+        controller.suspendOutput()
+        sink.samples.removeAll()
+        controller.resumeOutput()
+        sink.drain()
+        #expect(sink.samples == sound.dropFirst(PCM.preroll - sink.recoveryBytes))
+        #expect(controller.canReplay)
         controller.stop()
     }
 }

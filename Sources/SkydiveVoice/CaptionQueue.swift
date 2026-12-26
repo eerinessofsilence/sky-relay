@@ -23,21 +23,28 @@ final class CaptionQueue {
 
     private var tracks = [Track]()
     private var serial = 0
-    private var deliveredKeys = [(key: String, number: Int)]()
     private var activeNumber: Int?
-    private var blankSince: Duration?
-
-    func detach() {
-        // При замене потока оставляем лишь ключи уже отправленных реплик.
-        if !tracks.isEmpty { deliveredKeys = tracks.filter(\.delivered).map { ($0.key, $0.number) } }
-        tracks.removeAll()
-        blankSince = nil
+    private var baseline: Bool
+    var latestOnly: Bool
+    init(newOnly: Bool = false, latestOnly: Bool = false) {
+        baseline = newOnly
+        self.latestOnly = latestOnly
     }
 
-    func forgetDelivered() { deliveredKeys.removeAll() }
+    func detach() {
+        // Положение нужно для сопоставления неразборчивой области после обрыва.
+        tracks.removeAll { !$0.delivered }
+        for i in tracks.indices {
+            tracks[i].absent = nil
+            tracks[i].caption = tracks[i].caption.withoutPixels()
+        }
+    }
+
+    func emptyBaseline() { baseline = false }
+
+    func forgetDelivered() { tracks.removeAll { $0.delivered } }
 
     func invalidate() {
-        blankSince = nil
         // Неудачный OCR не подтверждает исчезновение уже прочитанного текста.
         for i in tracks.indices {
             tracks[i].absent = nil
@@ -50,6 +57,15 @@ final class CaptionQueue {
 
     func delivered(_ item: Item) {
         activeNumber = item.number
+        if latestOnly {
+            for i in tracks.indices where tracks[i].number < item.number { tracks[i].delivered = true }
+        }
+        if let i = tracks.firstIndex(where: { $0.number == item.number }) {
+            tracks[i].delivered = true
+        }
+    }
+
+    func ignore(_ item: Item) {
         if let i = tracks.firstIndex(where: { $0.number == item.number }) {
             tracks[i].delivered = true
         }
@@ -64,11 +80,6 @@ final class CaptionQueue {
     }
 
     func observe(_ captions: [Caption], at now: Duration, rejected: [CGRect] = []) -> Item? {
-        if captions.isEmpty && rejected.isEmpty {
-            let since = blankSince ?? now
-            blankSince = since
-            if now - since >= .milliseconds(200) { forgetDelivered() }
-        } else { blankSince = nil }
         var old = tracks
         var matches = [Int?](repeating: nil, count: captions.count)
         var unused = Set(old.indices)
@@ -99,13 +110,8 @@ final class CaptionQueue {
                 unused.remove(j)
                 track = old[j]
             } else {
-                let key = CaptionGate.key(caption.reply.text)
-                if let j = deliveredKeys.firstIndex(where: { $0.key == key }) {
-                    track = Track(number: deliveredKeys.remove(at: j).number, caption: caption, delivered: true)
-                } else {
-                    serial += 1
-                    track = Track(number: serial, caption: caption)
-                }
+                serial += 1
+                track = Track(number: serial, caption: caption, delivered: baseline)
             }
             if !track.delivered {
                 if track.readyAt != nil && (track.caption.reply.text != caption.reply.text ||
@@ -117,11 +123,11 @@ final class CaptionQueue {
                     track.readyAt = now
                 }
             }
-            track.caption = caption
+            track.caption = track.delivered ? caption.withoutPixels() : caption
             track.absent = nil
             tracks.append(track)
         }
-        if !captions.isEmpty && rejected.isEmpty { forgetDelivered() }
+        if rejected.isEmpty { baseline = false }
         // Одиночное мерцание не создаёт новую платную реплику. Скрытые
         // неподтверждённые фразы никогда не остаются в очереди.
         for j in old.indices where unused.contains(j) && old[j].delivered {
@@ -137,8 +143,12 @@ final class CaptionQueue {
                 tracks.append(old[j])
             }
         }
-        guard let next = tracks.filter({ !$0.delivered && CaptionGate.stability(for: $0.caption.reply.text) != nil })
-                .min(by: { $0.number < $1.number }), let ready = next.readyAt else { return nil }
+        // Допускаем обход меняющегося черновика после короткой выдержки.
+        let candidates = tracks.filter { !$0.delivered && CaptionGate.stability(for: $0.caption.reply.text) != nil }
+            .sorted { $0.number < $1.number }
+        guard let head = candidates.first, let next = latestOnly ? candidates.last : candidates.first(where: { $0.readyAt != nil }),
+              let ready = next.readyAt else { return nil }
+        if !latestOnly, next.number != head.number, now - ready < .milliseconds(350) { return nil }
         return Item(caption: next.caption, since: next.gate.since, readyAt: ready, number: next.number)
     }
 }

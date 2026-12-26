@@ -18,7 +18,7 @@ import ReplyRecognition
         var cornerRadius: CGFloat = 14
     }
 
-    func layer(_ labels: [Label], arrow: Bool = false, highlight: Bool = false) throws -> CGImage {
+    func layer(_ labels: [Label], arrow: Bool = false, highlight: Bool = false, gradient: Bool = false) throws -> CGImage {
         let c = try #require(CGContext(data: nil, width: 1400, height: 900, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -34,6 +34,16 @@ import ReplyRecognition
                 let radius: CGFloat = label.capsule ? 42 : label.cornerRadius
                 c.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
                 c.fillPath()
+            }
+            if gradient {
+                let rgb = CGColorSpaceCreateDeviceRGB()
+                let colors = [NSColor.blue.cgColor, NSColor.purple.cgColor] as CFArray
+                let ramp = try #require(CGGradient(colorsSpace: rgb, colors: colors, locations: nil))
+                c.saveGState()
+                c.clip(to: rect)
+                c.drawLinearGradient(ramp, start: CGPoint(x: rect.minX, y: rect.midY),
+                                     end: CGPoint(x: rect.maxX, y: rect.midY), options: [])
+                c.restoreGState()
             }
             if highlight {
                 c.setFillColor(NSColor.yellow.withAlphaComponent(0.85).cgColor)
@@ -178,21 +188,14 @@ import ReplyRecognition
         }
     }
 
-    @Test func newAboveOld() async throws {
+    @Test func onceRejectsSecondColumnAfterAttachment() async throws {
         let old = Label(x: 600, y: 100, fill: .blue)
         let new = Label(lines: ["Новый ответ."], x: 80, y: 600, color: .red)
         let first = try await read(layer([old]))
-        let second = try await read(layer([new, old]), after: first)
-        let same = try await read(layer([new, old]), after: second)
-        #expect(second.reply.text == "Новый ответ.")
-        #expect(same.reusedOCR && same.pattern == second.pattern)
-        var gate = CaptionGate(hopeOnly: false)
-        for (i, caption) in [first, second].enumerated() {
-            #expect(gate.ready(caption, at: .seconds(i*2)) == false)
-            #expect(gate.ready(caption, at: .seconds(i*2+1)) == true)
-        }
-        #expect(gate.ready(first, at: .seconds(5)) == false)
-        #expect(gate.ready(first, at: .seconds(6)) == false)
+        let changed = try layer([new, old])
+        await #expect(throws: Caption.Problem.multiple) { _ = try await self.read(changed, after: first) }
+        let batch = try await Task.detached { try Caption.scan(image: changed) }.value
+        #expect(batch.captions.map(\.reply.text) == ["Новый ответ.", "Sound check."])
     }
 
     @Test func ambiguousOrSensitive() async throws {
@@ -364,5 +367,78 @@ extension OverlayTests {
         let image = try layer([cut, spread[1]])
         let batch = try await Task.detached { try Caption.scan(image: image) }.value
         #expect(!batch.rejected.isEmpty && batch.captions.map(\.reply.text) == spread[1].lines)
+    }
+}
+
+extension OverlayTests {
+    @Test func auditOnceMustCheckAllPanels() async throws {
+        let image = try layer([Label(lines: ["API"], y: 680, fill: .black),
+                               Label(lines: ["key"], y: 180, fill: .black)])
+        await #expect(throws: Status.sensitive) { _ = try await self.read(image) }
+    }
+
+    @Test func auditDigitWithoutBox() async throws {
+        let image = try layer([Label(lines: ["5"], font: 40)])
+        let batch = try await Task.detached { try Caption.scan(image: image) }.value
+        #expect(batch.captions.map(\.reply.text) == ["5"])
+    }
+
+    @Test func auditReattachDuringRejectedActivePanel() async throws {
+        let a = try await read(layer([column[0]])), b = try await read(layer([column[1]]))
+        let q = CaptionQueue()
+        _ = q.observe([a], at: .zero)
+        q.delivered(try #require(q.observe([a], at: .seconds(1))))
+        q.detach()
+        _ = q.observe([b], at: .zero, rejected: [a.bounds])
+        _ = q.observe([b], at: .seconds(2), rejected: [a.bounds])
+        #expect(!q.canReplacePlayback)
+        q.detach()
+        _ = q.observe([a,b], at: .zero)
+        #expect(q.observe([a,b], at: .seconds(2))?.caption.reply.text == b.reply.text)
+    }
+}
+
+extension OverlayTests {
+    @Test func gradientDecorationAndScale() async throws {
+        for scale in [1.0, 1.5, 2.0] {
+            let image = try layer([Label(font: 30)], arrow: true, gradient: true)
+            let batch = try await Task.detached { try Caption.scan(image: image, scale: scale) }.value
+            #expect(batch.captions.map(\.reply.text) == ["Sound check."])
+        }
+    }
+
+    @Test func initialFrameAndLatestPolicy() async throws {
+        let image = try layer(column)
+        let c = try await Task.detached { try Caption.column(image: image) }.value
+        let q = CaptionQueue(newOnly: true)
+        #expect(q.observe([c[0]], at: .zero) == nil)
+        #expect(q.observe([c[0]], at: .seconds(1)) == nil)
+        #expect(q.observe(c, at: .seconds(2)) == nil)
+        #expect(q.observe(c, at: .seconds(3))?.caption.reply.text == c[1].reply.text)
+        let latest = CaptionQueue(newOnly: true, latestOnly: true)
+        latest.emptyBaseline()
+        #expect(latest.observe(c, at: .zero) == nil)
+        let last = try #require(latest.observe(c, at: .seconds(1)))
+        #expect(last.caption.reply.text == c[2].reply.text)
+        latest.delivered(last)
+        #expect(latest.observe(c, at: .seconds(2)) == nil)
+    }
+
+    @Test func changingDraftDoesNotStarveStableNeighbor() async throws {
+        let image = try layer(column)
+        var labels = column
+        labels[0].lines = ["Пёс спит"]
+        let other = try layer(labels)
+        let a = try await Task.detached { try Caption.column(image: image) }.value
+        let b = try await Task.detached { try Caption.column(image: other, previous: a) }.value
+        #expect(b[1].reusedOCR && b[2].reusedOCR)
+        #expect(a[1].samePanel(as: b[1]) && !a[0].samePanel(as: b[0]))
+        #expect(!a[1].withoutPixels().samePanel(as: b[1]))
+        let queue = CaptionQueue()
+        for i in 0...5 {
+            #expect(queue.observe(i.isMultiple(of: 2) ? a : b, at: .milliseconds(i * 200)) == nil)
+        }
+        let ready = try #require(queue.observe(a, at: .milliseconds(1200)))
+        #expect(ready.caption.reply.text == a[1].reply.text)
     }
 }

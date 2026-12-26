@@ -15,7 +15,18 @@ package struct Caption: Sendable {
     package let pattern: Int
     package let history: Set<Int>
     package let reusedOCR: Bool
-    private let pixels: Data
+    private var pixels: Data
+    private let original: String?
+    package func samePanel(as other: Caption) -> Bool {
+        !pixels.isEmpty && bounds == other.bounds && pattern == other.pattern &&
+            cropWidth == other.cropWidth && reply.text == other.reply.text && pixels == other.pixels
+    }
+
+    package func withoutPixels() -> Caption {
+        var copy = self
+        copy.pixels = Data()
+        return copy
+    }
     private let visible: Set<Int>
 
     package struct Batch: Sendable {
@@ -33,24 +44,39 @@ package struct Caption: Sendable {
 
     // Пропускаем отдельный неразборчивый блок. Неопределённый источник,
     // пересечение областей и признаки секрета по-прежнему блокируют весь кадр.
-    package static func scan(image: CGImage, previous: [Caption] = [], cache: [Caption] = []) throws -> Batch {
+    package static func scan(image: CGImage, previous: [Caption] = [], cache: [Caption] = [], oneColumn: Bool = false, scale: CGFloat = 2) throws -> Batch {
         var rejected = [CGRect]()
-        let panels = try Overlay(image).panels(isolateEdges: true, rejected: &rejected)
+        let panels = try Overlay(image, scale: scale).panels(isolateEdges: !oneColumn, rejected: &rejected)
         guard panels.count + rejected.count <= 8 else { throw Problem.multiple }
+        if oneColumn { try checkColumn(panels) }
+        let patterns = Set(panels.map(\.pattern))
+        var evidence = [String]()
         var result = [Caption]()
         for panel in readingOrder(panels) {
             guard !result.contains(where: { $0.bounds.intersects(panel.area) }),
                   !rejected.contains(where: { $0.intersects(panel.area) }) else { throw Problem.multiple }
             let old = (previous + cache + result).first(where: { $0.matches(panel) })
             do {
-                result.append(try Caption(panel, previous: old, patterns: [panel.pattern]))
+                let before = evidence.count
+                let item = try Caption(panel, previous: old, patterns: oneColumn ? patterns : [panel.pattern]) {
+                    evidence.append($0)
+                }
+                if evidence.count == before { evidence.append(item.reply.text) }
+                result.append(item)
             } catch Status.uncertain {
                 rejected.append(panel.area)
             }
         }
         if result.isEmpty && !rejected.isEmpty { throw Status.uncertain }
-        if result.count > 1 && Privacy.suspect(result.map(\.reply.text).joined(separator: " ")) {
+        if Privacy.suspect(evidence.joined(separator: " ")) ||
+            Privacy.suspect(result.map(\.reply.text).joined(separator: " ")) {
             throw Status.sensitive
+        }
+        if oneColumn {
+            guard rejected.isEmpty else { throw Status.uncertain }
+            guard let last = result.last else { throw Problem.shape }
+            if let prior = previous.last, patterns.subtracting(prior.visible).count > 1 { throw Problem.multiple }
+            return Batch(captions: [last])
         }
         return Batch(captions: result, rejected: rejected)
     }
@@ -84,24 +110,12 @@ package struct Caption: Sendable {
     }
 
     package init(image: CGImage, previous: Caption? = nil) throws {
-        var rejected = [CGRect]()
-        let panels = try Overlay(image).panels(isolateEdges: false, rejected: &rejected)
-        let patterns = Set(panels.map(\.pattern))
-        guard let last = panels.last else { throw Problem.shape }
-        let latest: Panel
-        if let previous {
-            let added = panels.filter { !previous.visible.contains($0.pattern) }
-            guard added.count <= 1 else { throw Problem.multiple }
-            latest = added.first ?? panels.first(where: { $0.pattern == previous.pattern }) ?? last
-        } else {
-            // При старте порядок неизвестен. Старое правило допустимо только для одной колонки.
-            try Self.checkColumn(panels)
-            latest = last
-        }
-        try self.init(latest, previous: previous, patterns: patterns)
+        let batch = try Self.scan(image: image, previous: previous.map { [$0] } ?? [], oneColumn: true)
+        guard let last = batch.captions.last else { throw Problem.shape }
+        self = last
     }
 
-    private init(_ latest: Panel, previous: Caption?, patterns: Set<Int>) throws {
+    private init(_ latest: Panel, previous: Caption?, patterns: Set<Int>, observe: (String) -> Void) throws {
         bounds = latest.area
         pattern = latest.pattern
         visible = patterns
@@ -109,9 +123,16 @@ package struct Caption: Sendable {
         pixels = latest.pixels
         if let previous, previous.matches(latest) {
             reply = previous.reply
+            original = previous.original
+            if let original { observe(original) }
             reusedOCR = true
         } else {
-            reply = try ReviewedText(crop: latest.crop, maxLines: 24, maxUnits: 500)
+            var raw: String?
+            reply = try ReviewedText(crop: latest.crop, maxLines: 24, maxUnits: 500) {
+                raw = $0
+                observe($0)
+            }
+            original = raw
             reusedOCR = false
         }
         cropWidth = latest.crop.width
@@ -135,7 +156,9 @@ private struct Overlay {
     private let context: CGContext
     private let rgba: UnsafePointer<UInt8>
 
-    init(_ image: CGImage) throws {
+    private let factor: CGFloat
+    init(_ image: CGImage, scale: CGFloat) throws {
+        factor = min(2, max(0.5, scale / 2))
         w = image.width
         h = image.height
         guard w >= 50, h >= 24, w <= 8192, h <= 8192, w*h <= 20_000_000,
@@ -172,7 +195,11 @@ private struct Overlay {
             let width = x1-x0+1, height = y1-y0+1
             guard count >= 3 else { continue }
             let rect = CGRect(x:x0, y:y0, width:width, height:height)
-            let background = width >= 52 && height >= 16 && count > width*height/2
+            // Сплошной индикатор Skydive и прямые разделители не являются буквами.
+            if width >= 30 && width < 52 && abs(width-height) <= 2 && count*10 > width*height*7,
+               intactCorners(x0,y0,x1,y1) { continue }
+            if width > 40 && height <= 3 && count >= width { continue }
+            let background = CGFloat(width) >= 52*factor && CGFloat(height) >= 16*factor && count > width*height/2
             let clearance = min(x0,y0,w-1-x1,h-1-y1)
             // Целая скруглённая подложка может касаться границы. Сравнение
             // противоположных краёв отличает касание от срезанного скругления.
@@ -186,7 +213,7 @@ private struct Overlay {
             if background {
                 guard width*height <= 2_000_000 else { throw Problem.shape }
                 boxes.append(rect)
-            } else if height <= 130, width <= 140, width < max(26, height*6),
+            } else if CGFloat(height) <= 130*max(1,factor), CGFloat(width) <= 140*max(1,factor), width < max(26, height*6),
                       height < max(32, width*14), count >= width*height/12 {
                 glyphs.append(rect)
             }
@@ -266,8 +293,11 @@ private struct Overlay {
         }
         var result: [CGRect] = []
         var lastLine = CGRect.null
-        for (box,n) in rows.sorted(by: { $0.box.minY < $1.box.minY }) where n >= 2 {
-            guard box.height >= 8, box.width >= 12 else { throw Problem.shape }
+        for (box,n) in rows.sorted(by: { $0.box.minY < $1.box.minY }) {
+            // Отдельная цифра может состоять из одного связного компонента.
+            if n == 1 && (box.height < 12*factor || box.width < 3*factor ||
+                          box.width > box.height*1.35 || box.height > box.width*6) { continue }
+            guard box.height >= 8, box.width >= (n == 1 ? 3 : 12) else { throw Problem.shape }
             if let prior = result.last, box.minY >= lastLine.maxY,
                box.minY-lastLine.maxY < max(box.height,lastLine.height)*1.45,
                min(abs(prior.minX-box.minX),abs(prior.midX-box.midX),abs(prior.maxX-box.maxX)) <= box.height {
@@ -294,6 +324,13 @@ private struct Overlay {
         var ink = [UInt8](repeating: 0, count: width*height)
         var left = width, right = -1, top = height, bottom = -1
         var peak: UInt8 = 0
+        // Цвет проверяем на двух независимых полях подложки. Иначе буквы,
+        // выступающие за край частичного маркера, выглядят как градиент.
+        func differentMargins(_ y: Int) -> Bool {
+            let start = 4*((y0+y)*w+x0)
+            return contrast(start+4*(width/4), start+4*(3*width/4)) > 12
+        }
+        let ramp = box == area && differentMargins(4) && differentMargins(height-5)
         for y in 0..<height {
             let row = (y0+y)*w+x0
             var l = 0, r = -1
@@ -313,12 +350,23 @@ private struct Overlay {
                 if r-l < 4 || y+y0 < Int(box.minY)+2 || y+y0 >= Int(box.maxY)-2 { r = -1 }
             }
             let base = (row+l)*4
+            // Градиент на плашке. Оцениваем фон между полями строки и
+            // вычитаем его только при заметной разнице цвета краёв.
+            let finish = (row+r)*4
+            let gradient = ramp && r > l && contrast(base, finish) > 18
             for x in 0..<width {
                 let i = 4*(row+x)
                 var value = rgba[i+3]
                 if x >= begin && x <= end {
                     guard x >= l, x <= r else { continue }
-                    value = contrast(i, base)
+                    if gradient {
+                        value = 0
+                        for channel in 0..<4 {
+                            let a = Int(rgba[base+channel]), b = Int(rgba[finish+channel])
+                            let estimate = a + (b-a)*(x-l)/(r-l)
+                            value = max(value, UInt8(abs(Int(rgba[i+channel])-estimate)))
+                        }
+                    } else { value = contrast(i, base) }
                 }
                 guard value >= 14 else { continue }
                 ink[y*width+x] = value
@@ -335,14 +383,14 @@ private struct Overlay {
                     if ink[row+x] == 0 { x += 1; continue }
                     let start = x
                     while x < width && ink[row+x] != 0 { x += 1 }
-                    guard x-start >= 36 else { continue }
+                    guard CGFloat(x-start) >= 36*factor else { continue }
                     let span = start..<x
                     let base = 4*((y0+y)*w+x0)
                     let color = base+4*start
                     guard span.allSatisfy({ contrast(color,base+4*$0) < 10 }) else { continue }
                     if let stripe = starts[span], contrast(color,stripe.base) < 10,
-                       y-stripe.y <= 150 {
-                        guard y-stripe.y >= 12 else { continue }
+                       CGFloat(y-stripe.y) <= 150*max(1,factor) {
+                        guard CGFloat(y-stripe.y) >= 12*factor else { continue }
                         for j in stripe.next...y {
                             let line = 4*((y0+j)*w+x0)
                             for k in span { ink[j*width+k] = contrast(line+4*k, stripe.base) }
@@ -359,7 +407,9 @@ private struct Overlay {
         }
         guard peak >= 38, right >= left, bottom-top >= 7 else { throw Problem.foreground }
         if box == area && min(left, width-1-right, top, height-1-bottom) < 3 { throw Problem.edge }
-        let cw = right-left+29, ch = bottom-top+29
+        let tiny = right-left <= bottom-top+3 && bottom-top < 56
+        let cw = tiny ? 80 : right-left+29, ch = tiny ? 80 : bottom-top+29
+        let padX = (cw - (right-left+1))/2, padY = (ch - (bottom-top+1))/2
         guard cw*ch <= 2_000_000, let gray = CGContext(data: nil, width: cw, height: ch,
             bitsPerComponent: 8, bytesPerRow: cw, space: CGColorSpaceCreateDeviceGray(),
             bitmapInfo: CGImageAlphaInfo.none.rawValue), let data = gray.data else { throw Problem.shape }
@@ -370,7 +420,7 @@ private struct Overlay {
         for y in top...bottom {
             for x in left...right {
                 let normalized = UInt8(Int(ink[y*width+x])*255/Int(peak))
-                output[(y-top+14)*cw+x-left+14] = 255-normalized
+                output[(y-top+padY)*cw+x-left+padX] = 255-normalized
                 hash.combine(normalized >= 128)
             }
         }

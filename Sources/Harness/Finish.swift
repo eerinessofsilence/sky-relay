@@ -11,7 +11,8 @@ package struct Project: Codable, Equatable {
 
     var valid: Bool {
         [root, worktree, target, build].allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            && build.count >= 12 && phase != ""
+            && [32, 40, 64].contains(build.utf8.count) && build.allSatisfy(\.isHexDigit)
+            && phase?.trimmingCharacters(in: .whitespacesAndNewlines) != ""
     }
 }
 

@@ -38,17 +38,34 @@ package enum Interruption: String {
     package private(set) var mode = Mode.off
     package private(set) var reason: Interruption?
     package private(set) var frames = 0
-    package private(set) var qaActive = false
+    private var qaOverride = false
+    private var activeTickets = Set<String>()
+    private var closedTickets = Set<String>()
+    package var qaActive: Bool { qaOverride || !activeTickets.isEmpty }
     package private(set) var recognition: Status?
     package private(set) var timbre: Timbre
     package private(set) var model: Model
     package private(set) var volume: Int
     private(set) var speed: Int
+    package var systemHealth: () -> String = { "Проверка устройств недоступна" }
+    package var hotkeyToggle: ((Bool) -> Bool)?
+    var hotkeysEnabled = false
+    var codexEnabled = false
+    var activeLanguage: SpokenLanguage?
+    var pausedAt: ContinuousClock.Instant?
+    var pausedTime = Duration.zero
     package var loginItem: ((Bool?) throws -> String)?
     package private(set) var suspended = false
     package private(set) var pauseVersion: UInt64 = 0
+    package var requireHeadphones: Bool { defaults.bool(forKey: "headphonesOnly") }
+    package var routeReady: () -> Bool = { true }
+    package var routeChanged: (() -> Void)?
+    package var newOnly = false
+    package var latestOnly: Bool { defaults.bool(forKey: "latestOnly") }
+    package var singlePending = false
+    package var canInterrupt: Bool { !speech.awaitingResponse }
     package var onPause: (() -> Void)?
-    private var cache: CaptionAudioCache?
+    var cache: CaptionAudioCache?
     private(set) var stats = SessionStats()
     private var cachedLatency: String?
     package var observeDevices: (Mode) -> Bool = { _ in true }
@@ -63,10 +80,10 @@ package enum Interruption: String {
         return max(0, Int(ceil((deadline - now()) / .seconds(1))))
     }
 
-    private let defaults: UserDefaults
-    private let ledger: Ledger
-    private let simulation: SpeechController
-    private var speech: SpeechController { online ?? simulation }
+    let defaults: UserDefaults
+    private let ledger: Ledger?
+    private let local: SpeechController
+    var speech: SpeechController { online ?? local }
     private var online: SpeechController?
     package var live: LiveAccount?
     package private(set) var liveLabel: String?
@@ -92,12 +109,15 @@ package enum Interruption: String {
     package var activeLabel: String { reviewing ? "Окно Skydive · локально" : liveLabel ?? mode.rawValue }
 
     package func beginReview() -> Bool {
-        guard !qaActive, mode == .off, observeDevices(.conversation) else { return false }
+        guard !qaActive, mode == .off, observeDevices(.conversation) else {
+            singlePending = false
+            return false
+        }
         reviewing = true
         return true
     }
 
-    private let output: MenuPlayer?
+    let output: VoicePlayer?
     private let now: () -> Duration
     private let automated: Bool
     private var session: Session?
@@ -110,23 +130,25 @@ package enum Interruption: String {
     private var pendingSample: Int?
     private let zone = TimeZone.current
     private let monthly = 150_000
-    var makeInput: (Session) throws -> any Input = { TestWindow(session: $0) }
+    var makeInput: (Session) throws -> any Input = { _ in throw SpeechError.denied }
     var makeLibrary: (Voice) throws -> PhraseLibrary = Signals.library
     var permitted: () -> Bool = { true }
 
-    package convenience init(ledger: Ledger, defaults: UserDefaults, player: MenuPlayer) {
-        self.init(ledger: ledger, defaults: defaults, player: player, stream: SimulatedStream(),
-                  automated: true, now: { .seconds(ProcessInfo.processInfo.systemUptime) })
+    package convenience init(defaults: UserDefaults, player: VoicePlayer) {
+        let clock: () -> Duration = { .seconds(ProcessInfo.processInfo.systemUptime) }
+        let local = SpeechController(transport: Offline(), keys: Offline(), ledger: Offline(),
+                                     player: player, now: clock)
+        self.init(ledger: nil, defaults: defaults, player: player, local: local, automated: false, now: clock)
     }
 
-    init(ledger: Ledger, defaults: UserDefaults, player: any Player, stream: SimulatedStream,
+    init(ledger: Ledger?, defaults: UserDefaults, player: any Player, local: SpeechController,
          automated: Bool, now: @escaping () -> Duration) {
         self.ledger = ledger
         self.defaults = defaults
         self.now = now
         self.automated = automated
-        simulation = stream.controller(ledger: ledger, player: player, now: now)
-        output = player as? MenuPlayer
+        self.local = local
+        output = player as? VoicePlayer
         timbre = Timbre(rawValue: defaults.object(forKey: "timbre") as? Int ?? 1) ?? .medium
         model = Model(rawValue: defaults.string(forKey: "model") ?? "") ?? .flash
         volume = min(100, max(0, defaults.object(forKey: "volume") as? Int ?? 35))
@@ -138,7 +160,8 @@ package enum Interruption: String {
     func setSpeed(_ percent: Int) {
         speed = min(200, max(50, percent))
         defaults.set(speed, forKey: "speedPercent")
-        output?.speed = speed
+        clearOverrides("speedPercent")
+        applySettings()
     }
 
     func suspendReading(_ value: Bool) throws {
@@ -146,12 +169,15 @@ package enum Interruption: String {
         guard suspended != value else { return }
         suspended = value
         if value {
+            pausedAt = .now
             pauseVersion &+= 1
             speech.suspendOutput()
             onPause?()
             stats.observation(reject: false, at: now())
-        } else if !waitingForOutput {
-            speech.resumeOutput()
+        } else {
+            if let pausedAt { pausedTime += pausedAt.duration(to: .now) }
+            pausedAt = nil
+            if !waitingForOutput { speech.resumeOutput() }
         }
     }
 
@@ -171,7 +197,8 @@ package enum Interruption: String {
     package func setVolume(_ percent: Int) {
         volume = min(100, max(0, percent))
         defaults.set(volume, forKey: "volume")
-        output?.volume = volume
+        clearOverrides("volume")
+        applySettings()
     }
 
     package private(set) var automatic = false
@@ -181,14 +208,18 @@ package enum Interruption: String {
         guard expected == generation, reviewing, !qaActive, mode == .off,
               let account = live, account.configured else { return false }
         let start = now()
-        do { try output?.warmUp() }
+        let ready = routeReady()
+        if !ready && once { pause(.audio); return false }
+        do { if ready { try output?.warmUp() } }
         catch { pause(.audio); return false }
         let current = Session(id: UUID(), generation: generation, start: start, deadline: (once || hopeOnly) ? start + .seconds(30) : nil)
         session = current
         account.lastSession = current.id
         online = SpeechController(transport: account.transport, keys: account.keys,
-                                  ledger: account.ledger, player: account.player, now: now)
+                                  ledger: account.ledger, player: account.player, now: now,
+                                  settleInBackground: account.backgroundWrites)
         reviewing = false
+        singlePending = false
         automatic = true
         stats = SessionStats()
         if continuous { cache = CaptionAudioCache() }
@@ -196,6 +227,7 @@ package enum Interruption: String {
         mode = .conversation
         liveLabel = hopeOnly ? "Проба Hope" : "Авто · Skydive"
         recognition = .waiting
+        if !ready { routeChanged?() }
         return true
     }
 
@@ -204,7 +236,7 @@ package enum Interruption: String {
 
     package func outputChanged() {
         guard continuous else {
-            if mode != .off { pause(.audio) }
+            if mode != .off || singlePending { pause(.audio) }
             return
         }
         guard !waitingForOutput else { return }
@@ -224,8 +256,7 @@ package enum Interruption: String {
 
     package func waitForWindow() {
         guard continuous else { return }
-        if speech.mode == .paused && speech.error != .denied { return handle(speech.error) }
-        if speech.mode == .paused { speech.stop() }
+        if speech.mode == .paused { return handle(speech.error) }
         recognition = .waiting
         if !busy { liveLabel = "Авто · Skydive" }
     }
@@ -240,17 +271,24 @@ package enum Interruption: String {
     @discardableResult
     package func speakCaption(_ caption: ReviewedText, expected: UInt64,
                               replacing: Bool = false,
+                              revalidate: @MainActor () async -> Bool = { true },
                               current: @MainActor () -> Bool = { true },
                               verified: @escaping @MainActor () -> Bool) async -> Bool {
         guard automatic, expected == generation, !qaActive, !waitingForOutput, !suspended, let session,
               let account = live, let profile = account.profile, let online,
               session.isActive(at: now()), verified(), online.mode != .paused else { return false }
         // activate останавливает старый плеер и делает его колбэки недействительными.
-        guard !busy || (continuous && replacing && current()) else { return false }
+        guard routeReady(), !busy || (continuous && replacing && canInterrupt && current()) else { return false }
         let line = LiveLine.response(caption)
         guard !hopeOnly || (captionNumber == 0 && line.text == SpokenLanguage.english.example) else { return false }
         // Номер резерва уникален и после отказа до POST. Границу новой
         // реплики определяет очередь по кадрам, а не список строк за сеанс.
+        guard !muted(line.language) else {
+            diagnostic = "Звук выключен для " + line.language.name
+            return false
+        }
+        activeLanguage = line.language
+        applySettings()
         captionNumber += 1
         let limits = Limits(reply: 500, session: hopeOnly ? 12 : 5000, day: 15000,
                             month: profile.monthly, zone: account.zone)
@@ -258,21 +296,29 @@ package enum Interruption: String {
         do {
             try online.activate(Approval(session: session, purpose: .approved(profile, line,
                 stillVerified: { [weak self] in
-                    self?.generation == expected && self?.automatic == true && verified()
+                    guard let self, self.generation == expected, self.automatic else { return false }
+                    // Готовую отправку разрешено дочитать при потере процесса.
+                    // До POST нужны и владелец, и разрешение, и актуальный кадр.
+                    if self.continuous && (self.online?.sentAt != nil || self.online?.cacheHit == true) { return self.permission?(false) ?? true }
+                    return verified()
                 }), limits: limits, captionNumber: captionNumber))
             let version = pauseVersion
             let began = candidateStart
             let queue = queuedTime
             let units = line.units
+            pausedTime = .zero
             cachedLatency = nil
             try await online.speakApproved(cache: cache, started: { [weak self] hit in
                 guard let self, self.workflowID == expected else { return }
                 let elapsed = began?.duration(to: .now)
-                self.stats.started(elapsed: elapsed, queue: queue, cachedUnits: hit ? units : 0)
+                self.stats.started(elapsed: elapsed, queue: queue, cachedUnits: hit ? units : 0,
+                                   first: self.online?.firstPacket, buffer: self.online?.firstBuffer,
+                                   pause: self.pausedTime)
                 if hit, let elapsed {
                     self.cachedLatency = "Кадр → плеер \(Int(elapsed / .milliseconds(1))) мс (кэш)"
                 }
-            }, current: { !self.waitingForOutput && !self.suspended && self.pauseVersion == version && current() })
+            }, revalidate: revalidate, current: { self.routeReady() && !self.muted(line.language) &&
+                !self.waitingForOutput && !self.suspended && self.pauseVersion == version && current() })
             guard generation == expected else { return false }
             if online.sentAt != nil { stats.sent() }
             return online.sentAt != nil || online.cacheHit
@@ -418,7 +464,7 @@ package enum Interruption: String {
     }
 
     package func setQA(_ active: Bool) {
-        qaActive = active
+        qaOverride = active
         if active && (session != nil || reviewing || onStop != nil) { pause(.qa) }
     }
 
@@ -433,6 +479,13 @@ package enum Interruption: String {
     }
 
     private func reset() {
+        codexEnabled = false
+        activeLanguage = nil
+        applySettings()
+        pausedAt = nil
+        pausedTime = .zero
+        singlePending = false
+        newOnly = false
         cache = nil
         cachedLatency = nil
         suspended = false
@@ -465,12 +518,38 @@ package enum Interruption: String {
     }
 
     package func replay() {
-        guard canReplay else { return }
+        guard canReplay, routeReady() else { return }
         do { try speech.replay() } catch { handle(error as? SpeechError) }
     }
 
     package func accept(_ notice: VerifiedNotice) throws {
-        try deliver(notice.event, id: notice.eventID)
+        try remember(notice.eventID)
+        if let key = notice.ticketKey {
+            if notice.event == .started {
+                guard !closedTickets.contains(key) else { throw SpeechError.duplicate }
+                activeTickets.insert(key)
+                if session != nil || reviewing || onStop != nil { pause(.qa) }
+            } else {
+                guard closedTickets.insert(key).inserted else { throw SpeechError.duplicate }
+                activeTickets.remove(key)
+            }
+        }
+        try playSignal(notice.event)
+    }
+
+    /// Только координатор после подтверждённого закрытия без голосового итога.
+    package func reconcileClosedQA(run: String, ticket: String) throws {
+        let key = try VerifiedNotice.ticket(run: run, id: ticket)
+        guard activeTickets.remove(key) != nil else { throw SpeechError.denied }
+        closedTickets.insert(key)
+    }
+
+    func turnEnded(_ digest: Data) throws {
+        guard digest.count == 32, codexEnabled, mode == .quiet, !qaActive, routeReady() else {
+            throw SpeechError.denied
+        }
+        try remember("turn-" + digest.base64EncodedString())
+        try speech.turnSignal()
     }
 
     func manualSignal(_ event: Phrase, id: String) throws {
@@ -513,7 +592,7 @@ package enum Interruption: String {
         try playSignal(.user)
     }
 
-    private var usage: Usage? { try? ledger.usage(session: lastSession, now: Date(), zone: zone) }
+    private var usage: Usage? { try? ledger?.usage(session: lastSession, now: Date(), zone: zone) }
     package var totals: [String] {
         guard let usage else { return [Interruption.storage.rawValue] }
         return ["Сеанс · \(usage.session) из 5 000", "Сегодня · \(usage.day) из 15 000",

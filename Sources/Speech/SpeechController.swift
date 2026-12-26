@@ -18,6 +18,7 @@ import ReplyRecognition
     private let transport: any Transport
     private let keys: any KeySource
     private let ledger: any Accounting
+    private let settleInBackground: Bool
     private let player: any Player
     private let now: () -> Duration
     private let date: () -> Date
@@ -35,6 +36,11 @@ import ReplyRecognition
     private var deadline: Duration?
     private var pcm = PCM()
     private var reported: Int?
+    private var playbackDeadline: Duration?
+    private var skipping = false
+    private var retainAudio = true
+    private var settlementPending = false
+    package var awaitingResponse: Bool { busy && (!ended || settlementPending) }
     private var buffers = 0
     private var scheduledBytes = 0
     private var outputVersion: UInt64 = 0
@@ -47,13 +53,14 @@ import ReplyRecognition
 
     package init(transport: any Transport, keys: any KeySource, ledger: any Accounting,
                  player: any Player, now: @escaping () -> Duration,
-                 date: @escaping () -> Date = Date.init) {
+                 date: @escaping () -> Date = Date.init, settleInBackground: Bool = false) {
         self.transport = transport
         self.keys = keys
         self.ledger = ledger
         self.player = player
         self.now = now
         self.date = date
+        self.settleInBackground = settleInBackground
     }
 
     package func activate(_ approval: Approval) throws {
@@ -78,7 +85,10 @@ import ReplyRecognition
         guard !outputSuspended else { return }
         outputSuspended = true
         outputVersion &+= 1
-        pcm.rewindScheduled(scheduledBytes)
+        playbackDeadline = nil
+        // Потребление промежуточного блока не доказывает, что устройство его вывело.
+        let margin = (player as? any BufferedPlayer)?.recoveryBytes ?? 0
+        pcm.rewindScheduled(scheduledBytes + margin)
         scheduledBytes = 0
         buffers = 0
         player.stop()
@@ -90,6 +100,26 @@ import ReplyRecognition
         guard let token else { return }
         do { try pump(token) }
         catch { fail(error as? SpeechError ?? .player) }
+    }
+
+    package func forgetReplay() {
+        replayData = nil
+        if busy { retainAudio = false; completedAudio = nil }
+    }
+
+    /// Пропускаем звук, уже начатый POST принимаем до подтверждения расхода.
+    package func skip() {
+        guard busy else { return }
+        skipping = true
+        outputVersion &+= 1
+        completedAudio = nil
+        firstAudio = nil
+        replayData = nil
+        playbackDeadline = nil
+        player.stop()
+        scheduledBytes = 0
+        buffers = 0
+        if ended && !settlementPending { clearOperation() }
     }
 
     package func stop() {
@@ -113,6 +143,10 @@ import ReplyRecognition
 
     private func clearOperation() {
         token = nil
+        skipping = false
+        retainAudio = true
+        settlementPending = false
+        playbackDeadline = nil
         completedAudio = nil
         firstAudio = nil
         player.stop()
@@ -158,6 +192,9 @@ import ReplyRecognition
         do {
             try validate(approval)
             if let deadline, now() >= deadline { throw SpeechError.timeout }
+            if let playbackDeadline, !outputSuspended, now() >= playbackDeadline {
+                throw SpeechError.player
+            }
         } catch { fail(error as? SpeechError ?? .denied) }
     }
 
@@ -176,6 +213,7 @@ import ReplyRecognition
 
     /// Каждая проба требует отдельного вызова. Очередь и переход к другой модели исключены.
     package func speakApproved(cache: CaptionAudioCache? = nil, started: ((Bool) -> Void)? = nil,
+                               revalidate: @MainActor () async -> Bool = { true },
                                current: @MainActor () -> Bool = { true }) async throws {
         guard let approval, !busy else { throw SpeechError.denied }
         let order = try Order(approved: approval, now: now())
@@ -191,7 +229,7 @@ import ReplyRecognition
             }
             completedAudio = { [weak cache] in cache?.store($0, for: key) }
         }
-        try await send(order, approval, current: current)
+        try await send(order, approval, revalidate: revalidate, current: current)
     }
 
     package func sample(_ slot: Int) async throws {
@@ -207,7 +245,8 @@ import ReplyRecognition
         guard !order.text.isEmpty, order.text.utf16.count <= approval.limits.reply else { throw SpeechError.length }
     }
 
-    private func send(_ order: Order, _ approval: Approval, current: @MainActor () -> Bool = { true }) async throws {
+    private func send(_ order: Order, _ approval: Approval,
+                      revalidate: @MainActor () async -> Bool = { true }, current: @MainActor () -> Bool = { true }) async throws {
         try check(order, approval)
         let op = UUID()
         token = op
@@ -229,14 +268,21 @@ import ReplyRecognition
                 try ledger.reserve(id: id, session: session, count: payload.units, limits: limits, now: instant)
             }.value
             reserved = true
+            let sourceOK = op == token && !Task.isCancelled && !skipping
+            let allowed = sourceOK ? await revalidate() : false
             guard op == token, !Task.isCancelled else { throw SpeechError.interrupted }
-            try check(order, approval)
-            guard current() else {
+            guard allowed, !skipping, current() else {
                 reserved = false
-                try ledger.settle(id: id, outcome: .unsent, reported: nil)
-                clearOperation()
+                try await settleUnsent(id)
+                if op == token {
+                    clearOperation()
+                    self.approval = nil
+                    monitor?.cancel()
+                    monitor = nil
+                }
                 return
             }
+            try check(order, approval)
             warnings = crossed
             deadline = now() + .seconds(10)
             let url = try ElevenLabs.endpoint(order.voice)
@@ -249,7 +295,7 @@ import ReplyRecognition
         } catch {
             var reason = error as? SpeechError ?? .storage
             if reserved {
-                do { try ledger.settle(id: id, outcome: .unsent, reported: nil) }
+                do { try await settleUnsent(id) }
                 catch { reason = .storage }
             }
             if op == token {
@@ -258,6 +304,12 @@ import ReplyRecognition
             }
             throw reason
         }
+    }
+
+    private func settleUnsent(_ id: String) async throws {
+        try await Task.detached { [ledger] in
+            try ledger.settle(id: id, outcome: .unsent, reported: nil)
+        }.value
     }
 
     private func receive(_ event: StreamEvent, url: URL, op: UUID) {
@@ -287,7 +339,22 @@ import ReplyRecognition
                 deadline = nil
                 ended = true
                 cancel = nil
-                try ledger.settle(id: id, outcome: .completed, reported: reported)
+                if settleInBackground {
+                    settlementPending = true
+                    // Создаём работу до выхода из callback. Стоп не отменяет учёт принятого потока.
+                    let write = Task.detached { [ledger, reported] in
+                        try ledger.settle(id: id, outcome: .completed, reported: reported)
+                    }
+                    Task { [weak self] in
+                        let result = await write.result
+                        guard let self, self.token == op else { return }
+                        self.settlementPending = false
+                        guard case .success = result else { self.fail(.storage); return }
+                        do { try self.pump(op) } catch { self.fail(.player) }
+                    }
+                } else {
+                    try ledger.settle(id: id, outcome: .completed, reported: reported)
+                }
             case .failure(let reason): throw reason
             }
             try pump(op)
@@ -296,6 +363,10 @@ import ReplyRecognition
 
     // Не более трёх запланированных блоков. Стоп всегда очищает очередь узла.
     private func pump(_ op: UUID) throws {
+        if skipping {
+            if ended && !settlementPending { clearOperation() }
+            return
+        }
         guard !outputSuspended else { return }
         let version = outputVersion
         let device = player as? any BufferedPlayer
@@ -312,11 +383,13 @@ import ReplyRecognition
                     guard let self, self.token == op, self.outputVersion == version else { return }
                     self.buffers -= 1
                     self.scheduledBytes -= size
+                    self.playbackDeadline = self.buffers == 0 ? nil : self.now() + .seconds(4)
                     do { try self.pump(op) }
                     catch { self.fail(error as? SpeechError ?? .player) }
                 }
                 if let device { try device.enqueue(block, final: ended && pcm.empty, played: done) }
                 else { try player.schedule(block, played: done) }
+                playbackDeadline = now() + .seconds(4)
                 if firstBuffer == nil, let requestStart { firstBuffer = now() - requestStart }
                 if let started = firstAudio {
                     firstAudio = nil
@@ -324,9 +397,9 @@ import ReplyRecognition
                 }
             } catch { throw SpeechError.player }
         }
-        guard ended, buffers == 0 else { return }
+        guard ended, buffers == 0, !settlementPending else { return }
         completedAudio?(pcm.data)
-        replayData = pcm.data
+        replayData = retainAudio ? pcm.data : nil
         clearOperation()
         if let next = pending, let approval {
             pending = nil
@@ -349,6 +422,16 @@ import ReplyRecognition
     }
 
     /// Только локальный сигнал постоянной амплитуды с плавными краями.
+    package func turnSignal() throws {
+        guard mode == .local, !busy else { throw SpeechError.denied }
+        let samples: [Int16] = (0..<4800).map { n in
+            let t = Double(n) / 24000
+            let envelope = min(1, Double(min(n, 4799 - n)) / 300)
+            return Int16(4200 * envelope * sin(2 * .pi * 660 * t)).littleEndian
+        }
+        try play(samples.withUnsafeBytes { Data($0) })
+    }
+
     package func checkContinuity() throws {
         guard mode == .local, !busy else { throw SpeechError.denied }
         let samples: [Int16] = (0..<48000).map { n in

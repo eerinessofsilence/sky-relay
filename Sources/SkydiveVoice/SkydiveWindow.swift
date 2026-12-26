@@ -17,7 +17,10 @@ enum CaptureProblem: Error {
     let scale: Float
     let fullOverlay: Bool
 
-    var stillRunning: Bool { !owner.isTerminated && owner.bundleIdentifier == Self.ownerID }
+    var stillRunning: Bool {
+        !owner.isTerminated && owner.bundleIdentifier == Self.ownerID &&
+            NSRunningApplication.runningApplications(withBundleIdentifier: Self.ownerID).count == 1
+    }
 
     static func signed(_ process: NSRunningApplication) -> Bool {
         guard process.bundleIdentifier == ownerID, !process.isTerminated else { return false }

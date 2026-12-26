@@ -6,18 +6,21 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "skydive-voice", targets: ["SkydiveVoice"]),
+        .executable(name: "sky-relay-hook", targets: ["CodexHook"]),
         .executable(name: "voice-budget", targets: ["VoiceBudget"]),
         .library(name: "ReplyRecognition", targets: ["ReplyRecognition"]),
         .executable(name: "reply-probe", targets: ["ReplyProbe"]),
     ],
     targets: [
-        .target(name: "LocalChannel"),
+        .target(name: "LocalChannel", linkerSettings: [.linkedFramework("Carbon")]),
+        .target(name: "TurnSignal", dependencies: ["LocalChannel"]),
+        .executableTarget(name: "CodexHook", dependencies: ["TurnSignal", "LocalChannel"]),
         .target(name: "Harness", dependencies: ["Speech"]),
         .testTarget(name: "HarnessTests", dependencies: ["Harness", "Speech"]),
-        .target(name: "VoiceControl", dependencies: ["LocalChannel", "Speech", "Harness", "SyntheticFrames", "ReplyRecognition"]),
+        .target(name: "VoiceControl", dependencies: ["LocalChannel", "Speech", "Harness", "ReplyRecognition", "TurnSignal"]),
         .executableTarget(name: "SkydiveVoice", dependencies: ["VoiceControl", "Speech"]),
         .testTarget(name: "VoiceControlTests", dependencies: [
-            "VoiceControl", "Speech", "ReplyRecognition", "SyntheticFrames", "SkydiveVoice", "Harness"
+            "VoiceControl", "Speech", "ReplyRecognition", "SyntheticFrames", "SkydiveVoice", "Harness", "TurnSignal"
         ]),
         .target(name: "Speech", dependencies: ["ReplyRecognition"]),
         .executableTarget(name: "VoiceBudget", dependencies: ["Speech"]),

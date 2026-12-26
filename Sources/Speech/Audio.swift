@@ -75,10 +75,12 @@ struct PCM {
 /// Промежуточный блок освобождает место при потреблении узлом.
 /// Последний завершает операцию только после физического вывода.
 @MainActor package protocol BufferedPlayer: Player {
+    var recoveryBytes: Int { get }
     func enqueue(_ pcm: Data, final: Bool, played: @escaping @MainActor @Sendable () -> Void) throws
 }
 
 extension BufferedPlayer {
+    package var recoveryBytes: Int { 0 }
     package func schedule(_ pcm: Data, played: @escaping @MainActor @Sendable () -> Void) throws {
         try enqueue(pcm, final: true, played: played)
     }
@@ -134,6 +136,12 @@ extension BufferedPlayer {
             Task { @MainActor in played() }
         }
         if !node.isPlaying { node.play() }
+    }
+
+    package var recoveryBytes: Int {
+        // При смене устройства допустим короткий перекат, чтобы не потерять слово.
+        let delay = max(0.25, min(0.6, engine.outputNode.presentationLatency + 0.1))
+        return 2 * Int(24_000 * delay * Double(speed))
     }
 
     package func warmUp() throws {

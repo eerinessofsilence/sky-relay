@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import SQLite3
 @testable import Speech
 
 struct LedgerTests {
@@ -74,5 +75,19 @@ struct LedgerTests {
         #expect(throws: SpeechError.storage) {
             try reopened.reserve(id: "new", session: session, count: 12, limits: limits, now: instant)
         }
+    }
+}
+
+extension LedgerTests {
+    @Test func snapshotWhileWriterHasReservedLock() throws {
+        let files = try Scratch()
+        var handle: OpaquePointer?
+        let opened = sqlite3_open_v2(files.ledger.file.path, &handle, SQLITE_OPEN_READWRITE, nil)
+        defer { sqlite3_close(handle) }
+        try #require(opened == SQLITE_OK)
+        try #require(sqlite3_exec(handle, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
+        defer { sqlite3_exec(handle, "ROLLBACK", nil, nil, nil) }
+        let usage = try files.ledger.usage(session: UUID(), now: instant, zone: utc)
+        #expect(usage.month == 0 && !usage.lastUnsettled)
     }
 }

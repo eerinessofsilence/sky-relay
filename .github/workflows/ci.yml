@@ -1,0 +1,37 @@
+name: Проверка sky-relay
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Проверить файлы и интерфейс команд
+        run: |
+          swift --version
+          python3 -I -B Packaging/check.py
+      - name: Собрать без внешних зависимостей
+        run: swift build -c release
+      - name: Выполнить локальную регрессию
+        run: swift test -c release --no-parallel
+      - name: Проверить синтетические данные и адаптер
+        run: |
+          swift run -c release --skip-build reply-probe
+          swift run -c release --skip-build voice-budget
+          python3 -I -B Packaging/check_hook.py
+      - name: Проверить пакет и подпись ad hoc
+        run: Packaging/build-app.sh --candidate

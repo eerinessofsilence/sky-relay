@@ -94,3 +94,13 @@ struct FilterTests {
         }
     }
 }
+
+extension FilterTests {
+    @Test func disagreementOnCriticalWords() {
+        for pair in [["не 5 а 15", "5 а 15"], ["не 5 а 15", "не 5 а 16"],
+                     ["it isn't ready", "it is ready"], ["никогда", "иногда"], ["без сахара", "с сахаром"]] {
+            #expect(!ReviewedText.agreeOnMeaning(pair))
+        }
+        #expect(ReviewedText.agreeOnMeaning(["это не 5 минут", "это не 5 минут."]))
+    }
+}

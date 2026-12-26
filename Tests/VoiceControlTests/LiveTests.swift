@@ -36,10 +36,10 @@ private struct DummyAccess: KeySource {
     let profile: LiveProfile
     var desk: VoiceDesk { rig.desk }
 
-    init(monthly: Int = 2000) throws {
+    init(monthly: Int = 2000, player: (any Player)? = nil) throws {
         rig = try Rig()
         account = LiveAccount(directory: rig.folder.appendingPathComponent("real-test"),
-            defaults: rig.settings, transport: endpoint, keys: DummyAccess(), player: rig.output)
+            defaults: rig.settings, transport: endpoint, keys: DummyAccess(), player: player ?? rig.output)
         profile = try LiveProfile(nik: String(repeating: "N", count: 20),
                                   hope: String(repeating: "H", count: 20), monthly: monthly)
         try account.configure(profile)
@@ -324,7 +324,7 @@ extension AutoVoiceTests {
         var calls = [Bool]()
         d.startCaptions = { local, _ in calls.append(local) }
         d.permission = { _ in false }
-        #expect(throws: SpeechError.denied) { try d.execute(.listen) }
+        #expect(throws: ControlError.permission) { try d.execute(.listen) }
         d.permission = { _ in true }
         d.setQA(true)
         #expect(throws: SpeechError.denied) { try d.execute(.listen) }
@@ -1090,7 +1090,8 @@ extension AutoVoiceTests {
         }
         var latency = [Int]()
         for i in 0..<20 {
-            let f = try LiveRig()
+            let sink = ProfilePlayer()
+            let f = try LiveRig(player: sink)
             defer { f.rig.clean() }
             let d = f.desk
             try #require(d.beginReview())
@@ -1105,9 +1106,18 @@ extension AutoVoiceTests {
                 #expect(fields["text"] == text)
                 let delay = Duration.milliseconds(750) - sent.duration(to: .now)
                 if delay > .zero { try await Task.sleep(for: delay) }
-                try f.endpoint.finish()
-                try #require(f.rig.output.bytes == 2400 && d.stats.starts == 1)
-                latency.append(Int(start.duration(to: .now) / .milliseconds(1)))
+                let url = try #require(f.endpoint.requests.first?.url)
+                f.endpoint.callback?(.response(url: url, status: 200, type: "audio/pcm", size: 96_000, reported: nil))
+                for _ in 0..<8 {
+                    f.endpoint.callback?(.bytes(Data(count: 12_000)))
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                f.endpoint.callback?(.end)
+                let first = try #require(sink.first)
+                try #require(d.stats.starts == 1)
+                latency.append(Int(start.duration(to: first) / .milliseconds(1)))
+                sink.finish()
+                #expect(sink.total == 96_000 && sink.last == 1)
                 d.stop()
             }, read: {
                 guard start.duration(to: .now) < .seconds(6) else { throw CaptureProblem.expired }
@@ -1225,5 +1235,121 @@ extension AutoVoiceTests {
         })
         #expect(heard == 7 && desk.stats.starts == 7)
         #expect(try f.account.usage().month == expected.reduce(0) { $0 + $1.utf16.count })
+    }
+}
+
+extension AutoVoiceTests {
+    @Test func auditUsageAfterProfileLoss() async throws {
+        let f = try LiveRig()
+        defer { f.rig.clean() }
+        await f.desk.speakLive(.example(.english), expected: f.desk.workflowID)
+        f.desk.stop()
+        f.rig.settings.removeObject(forKey: "nikID")
+        #expect(try f.desk.execute(.usage).contains("Неопределённо за все периоды · 12"))
+    }
+}
+
+extension AutoVoiceTests {
+    @Test func recheckOwnerAndOutputBeforeCommit() async throws {
+        let f = try LiveRig()
+        defer { f.rig.clean() }
+        let image = try OverlayTests().layer([.init()])
+        let c = try await Task.detached { try Caption(image: image) }.value
+        let desk = f.desk
+        let id = desk.workflowID
+        try #require(desk.beginReview() && desk.beginAutomatic(expected: id, hopeOnly: false))
+        let sent = await desk.speakCaption(c.reply, expected: id, revalidate: { false }, verified: { true })
+        #expect(!sent && f.endpoint.requests.isEmpty)
+        let changed = await desk.speakCaption(c.reply, expected: id, revalidate: {
+            desk.routeReady = { false }
+            return true
+        }, verified: { true })
+        #expect(!changed && f.endpoint.requests.isEmpty)
+        #expect(try f.account.usage().month == 0)
+        desk.stop()
+        try #require(desk.beginReview())
+        #expect(!desk.beginAutomatic(expected: desk.workflowID, hopeOnly: false, once: true))
+        #expect(desk.reason == .audio && !desk.automatic)
+    }
+
+    @Test func paddingIsNotNewContent() throws {
+        let frames = WindowFrames(width: 100, height: 60)
+        let data = Data(count: 400 * 60)
+        frames.accept(data, stride: 400)
+        let old = try frames.snapshot()
+        var padded = Data(count: 416 * 60)
+        padded[411] = 100
+        frames.accept(padded, stride: 416)
+        #expect(frames.current(old))
+        padded[416 * 59 + 399] = 150
+        frames.accept(padded, stride: 416)
+        #expect(!frames.current(old))
+    }
+
+    @Test func uncertainTailSuppressesStartupReplay() async throws {
+        let f = try LiveRig()
+        defer { f.rig.clean() }
+        let scene = OverlayTests()
+        let image = try scene.layer([.init()])
+        let c = try await Task.detached { try Caption(image: image) }.value
+        let d = f.desk
+        try #require(d.beginReview() && d.beginAutomatic(expected: d.workflowID, hopeOnly: false))
+        await d.speakCaption(c.reply, expected: d.workflowID, verified: { true })
+        d.stop()
+        #expect(try f.account.usage().lastUnsettled)
+        let second = f.rig.fresh()
+        second.live = f.account
+        try #require(second.beginReview())
+        try await AutoRead.follow(second, localOnly: false, once: false, id: second.workflowID) { q in
+            #expect(q.observe([c], at: .zero) == nil)
+            #expect(q.observe([c], at: .seconds(3)) == nil)
+            second.stop()
+        }
+        #expect(f.endpoint.requests.count == 1)
+    }
+}
+
+@MainActor private final class ProfilePlayer: BufferedPlayer {
+    var first: ContinuousClock.Instant?
+    var total = 0
+    var last = 0
+    private var callbacks: [@MainActor @Sendable () -> Void] = []
+
+    func enqueue(_ pcm: Data, final: Bool, played: @escaping @MainActor @Sendable () -> Void) {
+        if first == nil { first = .now }
+        total += pcm.count
+        if final { last += 1 }
+        callbacks.append(played)
+    }
+
+    func finish() { while !callbacks.isEmpty { callbacks.removeFirst()() } }
+    func stop() { callbacks.removeAll() }
+}
+
+extension AutoVoiceTests {
+    @Test func mutedVoiceDoesNotBlockOtherLanguageOrReserve() async throws {
+        let f = try LiveRig()
+        defer { f.rig.clean() }
+        let desk = f.desk
+        let image = try OverlayTests().layer([.init(lines: ["Снег идёт."], y: 650), .init()])
+        let batch = try await Task.detached { try Caption.column(image: image) }.value
+        try #require(batch.count == 2)
+        _ = try desk.execute(.voiceVolume(.russian, 0))
+        try #require(desk.beginReview())
+        let since = ContinuousClock.now
+        try await AutoRead.watch(desk, localOnly: false, id: desk.workflowID, verified: { true },
+            checkWindow: {
+                try f.endpoint.finish()
+                #expect(f.endpoint.requests.first?.url?.pathComponents.contains(f.profile.hope.id) == true)
+                _ = try desk.execute(.clearCache)
+                f.rig.output.finish()
+                #expect(!desk.canReplay)
+                desk.stop()
+            }, read: {
+                guard since.duration(to: .now) < .seconds(4) else { throw CaptureProblem.expired }
+                return batch
+            })
+        #expect(f.endpoint.requests.count == 1)
+        #expect(try f.account.usage().month == 12)
     }
 }

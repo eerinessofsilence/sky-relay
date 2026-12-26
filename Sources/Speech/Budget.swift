@@ -16,10 +16,11 @@ package struct Limits: Sendable {
 
 package enum Outcome: Int { case unknown, completed, unsent }
 package enum Scope: Hashable { case session, day, month }
-package struct Usage {
+package struct Usage: Sendable {
     package let session, day, month, unknown: Int
     // Две величины по одним и тем же завершённым попыткам за месяц.
     package let measuredUnits, reportedCost: Int
+    package let lastUnsettled: Bool
 }
 package protocol Accounting: Sendable {
     func reserve(id: String, session: UUID, count: Int, limits: Limits, now: Date) throws -> Set<Scope>
@@ -84,10 +85,10 @@ package struct Ledger: Accounting {
     }
 
     package func usage(session: UUID, now: Date, zone: TimeZone) throws -> Usage {
-        try transaction { db in try db.usage(session, db.period(now, zone: zone)) }
+        try transaction(readOnly: true) { db in try db.usage(session, db.period(now, zone: zone)) }
     }
 
-    private func transaction<T>(_ body: (Database) throws -> T) throws -> T {
+    private func transaction<T>(readOnly: Bool = false, _ body: (Database) throws -> T) throws -> T {
         var handle: OpaquePointer?
         guard file.isFileURL else { throw SpeechError.storage }
         // /var на macOS — ссылка. Разрешаем родительский путь, но не ссылку на сам файл.
@@ -100,7 +101,7 @@ package struct Ledger: Accounting {
         let db = Database(handle: handle)
         sqlite3_busy_timeout(handle, 250)
         try db.execute("PRAGMA synchronous=FULL")
-        try db.execute("BEGIN IMMEDIATE")
+        try db.execute(readOnly ? "BEGIN" : "BEGIN IMMEDIATE")
         do {
             guard try db.row("SELECT quick_check='ok' FROM pragma_quick_check LIMIT 1") == [1]
             else { throw SpeechError.storage }
@@ -142,7 +143,8 @@ private struct Database {
             """, [String(day / 100), session.uuidString, String(day)])
         guard let values, values.count == 6 else { throw SpeechError.storage }
         return Usage(session: values[0], day: values[1], month: values[2], unknown: values[3],
-                     measuredUnits: values[4], reportedCost: values[5])
+                     measuredUnits: values[4], reportedCost: values[5],
+                     lastUnsettled: try row("SELECT outcome FROM attempts WHERE outcome<>2 ORDER BY rowid DESC LIMIT 1") == [0])
     }
 
     func execute(_ sql: String, _ args: [String?] = []) throws {

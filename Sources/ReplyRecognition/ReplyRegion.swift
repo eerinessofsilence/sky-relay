@@ -35,7 +35,7 @@ struct ReplyRegion {
         // На большой пустой панели Vision иногда не находит одиночную цифру.
         // Увеличиваем маленький знак со всеми его пикселями и полями до OCR.
         let inkHeight = bottom - top + 1
-        if (16...36).contains(inkHeight), right - left + 1 <= inkHeight,
+        if (8...56).contains(inkHeight), right - left + 1 <= inkHeight,
            width >= 80, height >= 80 {
             let x = min(width - 80, max(0, (left + right) / 2 - 40))
             let y = min(height - 80, max(0, (top + bottom) / 2 - 40))

@@ -2,6 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 identity=-
+destination="$PWD/.build"
+if [ "${1:-}" = --candidate ]; then
+    destination="$destination/candidate"
+    shift
+fi
+[ "$#" -le 1 ] || exit 64
 case "${1:-}" in
     --development)
         identity=$(security find-identity -v -p codesigning | awk '/"Apple Development:/ {print $2}')
@@ -14,7 +20,19 @@ case "${1:-}" in
 esac
 swift build -c release --product skydive-voice
 bin=$(swift build -c release --show-bin-path)
-app="$PWD/.build/Skydive Voice.app"
+app="$destination/Skydive Voice.app"
+if [ -e "$app" ] && [ "$destination" = "$PWD/.build" ]; then
+    if /usr/bin/pgrep -x skydive-voice >/dev/null; then
+        echo "Завершите процесс через skydive --quit или укажите --candidate." >&2
+        exit 1
+    else
+        [ "$?" -eq 1 ] || { echo "Не удалось проверить процесс." >&2; exit 1; }
+    fi
+    if [ "$identity" = - ] && codesign -dv "$app" 2>&1 | grep -q '^TeamIdentifier=[A-Z0-9]'; then
+        echo "Сохраните действующую подпись через --development." >&2
+        exit 1
+    fi
+fi
 mkdir -p "$app/Contents/MacOS"
 plutil -lint Packaging/Info.plist
 cp Packaging/Info.plist "$app/Contents/Info.plist"

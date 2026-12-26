@@ -16,10 +16,8 @@ import VoiceControl
                                                      mElement: kAudioObjectPropertyElementMain)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let root = URL.applicationSupportDirectory.appending(path: "SkydiveVoice/Synthetic")
-        let ledger = Ledger(file: root.appendingPathComponent("usage.sqlite"))
-        let player = MenuPlayer()
-        let desk = VoiceDesk(ledger: ledger, defaults: .standard, player: player)
+        let player = VoicePlayer()
+        let desk = VoiceDesk(defaults: .standard, player: player)
         desk.live = LiveAccount(player: player)
         do {
             server = try LocalServer(desk: desk)
@@ -39,19 +37,24 @@ import VoiceControl
             if request { Task { @MainActor in _ = CGRequestScreenCaptureAccess() } }
             return false
         }
+        desk.routeReady = { [weak self, weak desk] in
+            guard let route = OutputRoute.current() else { return false }
+            return self?.activeRoute == route && (desk?.requireHeadphones != true || route.headphones)
+        }
         desk.startCaptions = { [weak desk] localOnly, once in
             guard let desk else { throw SpeechError.denied }
-            try AutoRead.start(desk, localOnly: localOnly, once: once)
+            try AutoRead.start(desk, localOnly: localOnly, once: once, newOnly: desk.newOnly)
         }
         desk.quit = { DispatchQueue.main.async { NSApp.terminate(nil) } }
-        if !FileManager.default.fileExists(atPath: root.path) {
-            do {
-                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
-                                                        attributes: [.posixPermissions: 0o700])
-                try ledger.provision(zone: .current)
-            } catch { desk.pause(.storage) }
+        desk.systemHealth = {
+            let owners = NSRunningApplication.runningApplications(withBundleIdentifier: SkydiveWindow.ownerID)
+            let source = owners.isEmpty ? "нет процесса" :
+                (owners.count == 1 && SkydiveWindow.signed(owners[0]) ? "подпись подтверждена" : "не подтверждён")
+            let route = OutputRoute.current().map { $0.headphones ? "наушники" : "другой выход" } ?? "нет устройства"
+            return "Skydive · " + source + " · звук · " + route
         }
-
+        desk.hotkeyToggle = Hotkeys.toggle
+        Hotkeys.desk = desk
         desk.observeDevices = { [weak self] mode in self?.observe(mode) ?? false }
         desk.stopObserving = { [weak self] in self?.stopObserving() }
     }
@@ -71,7 +74,8 @@ import VoiceControl
                     try? await Task.sleep(for: .milliseconds(250))
                     while !Task.isCancelled, self?.observation == version, let desk,
                           desk.workflowID == session, desk.waitingForOutput {
-                        if let next = OutputRoute.current(), self?.activeRoute?.allows(next) ?? next.headphones,
+                        if let next = OutputRoute.current(), !desk.requireHeadphones || next.headphones,
+                           self?.activeRoute?.allows(next) ?? next.headphones,
                            desk.reconnectOutput(expected: session) {
                             self?.activeRoute = next
                             return
@@ -83,6 +87,11 @@ import VoiceControl
         }
         guard AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &output,
                                                   .main, listener) == noErr else { return false }
+        desk?.routeChanged = { [weak self] in
+            guard let self else { return }
+            var address = self.output
+            listener(1, &address)
+        }
         deviceListener = listener
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sleepSoon),
             name: NSWorkspace.willSleepNotification, object: nil)
@@ -105,6 +114,7 @@ import VoiceControl
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        _ = Hotkeys.toggle(false)
         desk?.stop()
         server?.shutdown()
     }
@@ -114,6 +124,7 @@ import VoiceControl
         reconnect?.cancel()
         reconnect = nil
         activeRoute = nil
+        desk?.routeChanged = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
         if let deviceListener {

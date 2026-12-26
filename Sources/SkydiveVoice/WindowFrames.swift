@@ -9,6 +9,7 @@ final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     private var latest: CGImage?
     private var received: ContinuousClock.Instant?
     private var previousData: Data?
+    private var previousStride = 0
     private var stopped = false
     private let width: Int, height: Int
 
@@ -72,12 +73,32 @@ final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         let stride = CVPixelBufferGetBytesPerRow(buffer)
         guard let base = CVPixelBufferGetBaseAddress(buffer), stride >= width*4 else { close(); return }
-        accept(Data(bytes: base, count: stride*height), stride: stride)
+        guard stride <= width*4 + 4096 else { close(); return }
+        accept(UnsafeRawPointer(base), stride: stride)
     }
 
     func accept(_ data: Data, stride: Int) {
         guard stride >= width*4, stride <= width*4 + 4096, data.count == stride*height else { close(); return }
-        if lock.withLock({ stopped || previousData == data }) { return }
+        data.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress { accept(base, stride: stride) }
+        }
+    }
+
+    // Вызовы приходят с последовательной очереди SCStream. Сначала сравниваем
+    // видимые байты, не копируем буфер или межстрочное выравнивание при дубликате.
+    private func accept(_ base: UnsafeRawPointer, stride: Int) {
+        let (prior, oldStride) = lock.withLock { (previousData, previousStride) }
+        let rowLength = width * 4
+        if let prior, prior.withUnsafeBytes({ bytes -> Bool in
+            guard let old = bytes.baseAddress else { return false }
+            if stride == rowLength && stride == oldStride {
+                return memcmp(old, base, stride * height) == 0
+            }
+            return (0..<height).allSatisfy {
+                memcmp(old + $0 * oldStride, base + $0 * stride, rowLength) == 0
+            }
+        }) { return }
+        let data = Data(bytes: base, count: stride*height)
         guard let provider = CGDataProvider(data: data as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                 bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
@@ -88,6 +109,7 @@ final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
             guard !stopped else { return }
             received = .now
             latest = image
+            previousStride = stride
             previousData = data
         }
     }
@@ -130,6 +152,7 @@ final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         closed = true
         frames.close()
         processed = nil
+        selected = nil
         previous.removeAll()
         reusable.removeAll()
         cached = nil
@@ -138,13 +161,23 @@ final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
 
     var isCurrent: Bool { frames.current(processed) }
 
-    func validate() async throws -> Bool {
+    var selected: Caption?
+
+    func validate(once: Bool, force: Bool = false) async throws -> Bool {
         // Если окно проверено в этом же такте, не перечисляем окна дважды.
-        if checked.duration(to: .now) >= .milliseconds(40) {
+        if force || checked.duration(to: .now) >= .milliseconds(40) {
             _ = try await window.resolve()
             checked = .now
         }
-        return isCurrent
+        if isCurrent { return true }
+        // При анимации соседа даём один шанс свежему кадру. Обязательны
+        // проверка всего слоя, та же позиция и точные пиксели выбранной реплики.
+        guard !once, let selected else { return false }
+        do {
+            let fresh = try await read(once: false)
+            return isCurrent && fresh.contains { $0.samePanel(as: selected) }
+        } catch is Status { return false }
+        catch is Caption.Problem { return false }
     }
 
     func read(once: Bool) async throws -> [Caption] {
@@ -157,11 +190,9 @@ final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         if image === processed, let cached { return try cached.get().captions }
         let old = previous
         let cache = reusable
+        let scale = CGFloat(window.scale)
         let result = await Task.detached(priority: .userInitiated) {
-            Result {
-                if once { return Caption.Batch(captions: [try Caption(image: image, previous: old.last)]) }
-                return try Caption.scan(image: image, previous: old, cache: cache)
-            }
+            Result { try Caption.scan(image: image, previous: old, cache: cache, oneColumn: once, scale: scale) }
         }.value
         try Task.checkCancellation()
         guard let arrival = frames.arrival(of: image) else {
