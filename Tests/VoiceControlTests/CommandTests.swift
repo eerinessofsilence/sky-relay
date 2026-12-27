@@ -49,6 +49,13 @@ struct CommandTests {
         }
         let off = try await call("status")
         #expect(off.contains("Выключено"))
+        let engine = try await call("engine-local")
+        #expect(engine.contains("local"))
+        let changed = try await call("dictionary", #"["add","Skydive","Скайдайв"]"#)
+        #expect(changed.hasPrefix("0 "))
+        let panel = try await call("monitor")
+        #expect(panel.contains("macOS") && !panel.contains("Скайдайв"))
+        _ = try await call("engine-elevenlabs")
         r.desk.select(.harness)
         let usage = try await call("usage")
         #expect(usage.contains("Реальные запросы · 0"))
@@ -107,5 +114,20 @@ extension CommandTests {
         let result = stats.summary.joined()
         #expect(result.contains("1250 мс") && result.contains("400 мс") && result.contains("1 из 2"))
         #expect(stats.saved == 8)
+    }
+}
+
+extension CommandTests {
+    @MainActor @Test func quitAcknowledgedBeforeTermination() async throws {
+        let r = try Rig()
+        defer { r.clean() }
+        let directory = r.folder
+        let server = try LocalServer(desk: r.desk, directory: directory)
+        defer { server.shutdown() }
+        var calls = 0
+        r.desk.quit = { calls += 1 }
+        let response = try await Task.detached { try CLI.call("quit", directory: directory) }.value
+        #expect(response.hasPrefix("0 ") && calls == 1)
+        #expect(throws: SpeechError.interrupted) { try CLI.call("status", directory: directory) }
     }
 }

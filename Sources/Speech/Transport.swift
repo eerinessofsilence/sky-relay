@@ -84,6 +84,7 @@ package final class HTTPS: Transport {
         delegate.receivers[task.taskIdentifier] = receive
         task.resume()
         return { [delegate] in
+            delegate.errors.removeValue(forKey: task.taskIdentifier)
             delegate.receivers.removeValue(forKey: task.taskIdentifier)
             task.cancel()
         }
@@ -98,6 +99,8 @@ package final class HTTPS: Transport {
 final class StreamDelegate: NSObject, URLSessionDataDelegate {
     // У каждой задачи отдельный получатель. Отмена одной не затрагивает следующую.
     @MainActor var receivers = [Int: Receiver]()
+
+    @MainActor var errors = [Int: (status: Int, body: Data)]()
 
     // Все вызовы делегата поступают строго на OperationQueue.main.
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -115,6 +118,20 @@ final class StreamDelegate: NSObject, URLSessionDataDelegate {
             MainActor.assumeIsolated { receivers.removeValue(forKey: dataTask.taskIdentifier)?(.failure(.format)) }
             return
         }
+        if http.statusCode != 200 {
+            MainActor.assumeIsolated {
+                let id = dataTask.taskIdentifier
+                guard receivers[id] != nil, url == dataTask.originalRequest?.url,
+                      (400...599).contains(http.statusCode) else {
+                    receivers.removeValue(forKey: id)?(.failure(.address))
+                    completionHandler(.cancel)
+                    return
+                }
+                errors[id] = (http.statusCode, Data())
+                completionHandler(.allow)
+            }
+            return
+        }
         let size = http.expectedContentLength
         let event = StreamEvent.response(
             url: url, status: http.statusCode,
@@ -122,18 +139,38 @@ final class StreamDelegate: NSObject, URLSessionDataDelegate {
             size: size < 0 ? nil : Int(size),
             reported: http.value(forHTTPHeaderField: "character-cost").flatMap(Int.init))
         MainActor.assumeIsolated { receivers[dataTask.taskIdentifier]?(event) }
-        completionHandler(http.statusCode == 200 ? .allow : .cancel)
+        completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        MainActor.assumeIsolated { receivers[dataTask.taskIdentifier]?(.bytes(data)) }
+        MainActor.assumeIsolated {
+            let id = dataTask.taskIdentifier
+            guard var error = errors[id] else { receivers[id]?(.bytes(data)); return }
+            guard data.count <= 4096 - error.body.count else {
+                errors[id] = nil
+                receivers.removeValue(forKey: id)?(.failure(.http(error.status)))
+                dataTask.cancel()
+                return
+            }
+            error.body.append(data)
+            errors[id] = error
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let event: StreamEvent = switch (error as? URLError)?.code {
+        case .notConnectedToInternet: .failure(.offline)
         case .timedOut: .failure(.timeout)
         default: error == nil ? .end : .failure(.interrupted)
         }
-        MainActor.assumeIsolated { receivers.removeValue(forKey: task.taskIdentifier)?(event) }
+        MainActor.assumeIsolated {
+            let id = task.taskIdentifier
+            let receive = receivers.removeValue(forKey: id)
+            if let rejected = errors.removeValue(forKey: id) {
+                let reason = error == nil ? ProviderCode.failure(status: rejected.status, body: rejected.body)
+                                          : .http(rejected.status)
+                receive?(.failure(reason))
+            } else { receive?(event) }
+        }
     }
 }

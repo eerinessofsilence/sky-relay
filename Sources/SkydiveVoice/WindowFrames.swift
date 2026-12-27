@@ -1,3 +1,4 @@
+import VoiceControl
 import Foundation
 import ScreenCaptureKit
 import ReplyRecognition
@@ -180,6 +181,7 @@ final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         catch is Caption.Problem { return false }
     }
 
+    private(set) var timing = FrameTiming()
     func read(once: Bool) async throws -> [Caption] {
         if checked.duration(to: .now) >= .milliseconds(400) {
             _ = try await window.resolve()
@@ -187,13 +189,19 @@ final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         }
         let image = try frames.snapshot()
         newFrameAt = nil
+        timing = FrameTiming()
         if image === processed, let cached { return try cached.get().captions }
         let old = previous
         let cache = reusable
         let scale = CGFloat(window.scale)
+        let meter = VisionTiming()
+        let scanStart = ContinuousClock.now
         let result = await Task.detached(priority: .userInitiated) {
-            Result { try Caption.scan(image: image, previous: old, cache: cache, oneColumn: once, scale: scale) }
+            VisionTiming.$current.withValue(meter) {
+                Result { try Caption.scan(image: image, previous: old, cache: cache, oneColumn: once, scale: scale) }
+            }
         }.value
+        let scan = scanStart.duration(to: .now)
         try Task.checkCancellation()
         guard let arrival = frames.arrival(of: image) else {
             // Сохраняем только результат OCR для точного сравнения пикселей.
@@ -201,6 +209,7 @@ final class WindowFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
             reusable = (try? result.get().captions) ?? []
             throw Status.stale
         }
+        timing = FrameTiming(wait: arrival.duration(to: scanStart), scan: scan, ocr: meter.elapsed)
         newFrameAt = arrival
         reusable.removeAll()
         processed = image

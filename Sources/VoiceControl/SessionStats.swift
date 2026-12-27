@@ -8,6 +8,10 @@ struct SessionStats {
     private(set) var saved = 0
     private(set) var rejected = 0
     private(set) var requests = 0
+    private(set) var startsByLanguage = ["ru": 0, "en": 0]
+    private(set) var deviceStarts = 0
+    private(set) var last = [String: Int]()
+    private(set) var lastSource = ""
     private var rejectedSince: Duration?
     private var counted = false
 
@@ -22,7 +26,7 @@ struct SessionStats {
             guard let maximum = sorted.last else { return ["count": 0] }
             func p(_ n: Int) -> Int { sorted[(n * sorted.count - 1) / 100] }
             return ["count": sorted.count, "mean": sorted.reduce(0, +) / sorted.count,
-                    "p50": p(50), "p95": p(95), "max": maximum, "slow": sorted.filter { $0 > 1500 }.count]
+                    "p50": p(50), "p90": p(90), "over2s": sorted.filter { $0 > 2000 }.count, "p95": p(95), "max": maximum, "slow": sorted.filter { $0 > 1500 }.count]
         }
     }
 
@@ -39,36 +43,71 @@ struct SessionStats {
     mutating func sent() { requests += 1 }
 
     mutating func started(elapsed: Duration?, queue: Duration, cachedUnits: Int,
-                          first: Duration? = nil, buffer: Duration? = nil, pause: Duration = .zero) {
+                          first: Duration? = nil, buffer: Duration? = nil, pause: Duration = .zero,
+                          language: SpokenLanguage? = nil, device: Bool = false,
+                          timing: CaptionTiming? = nil, dispatched: ContinuousClock.Instant? = nil) {
         starts += 1
-        if cachedUnits > 0 { hits += 1; saved += cachedUnits }
+        if let language { startsByLanguage[language.rawValue, default: 0] += 1 }
+        if device { deviceStarts += 1 }
+        if cachedUnits > 0 {
+            hits += 1
+            if !device { saved += cachedUnits }
+        }
+        lastSource = (device ? "macOS" : "ElevenLabs") + (cachedUnits > 0 ? " · кэш" : "")
+        last = [:]
         guard let elapsed, elapsed >= .zero else { return }
-        latency["total", default: Series()].add(elapsed)
-        latency["queue", default: Series()].add(queue)
-        if pause > .zero { latency["pause", default: Series()].add(pause) }
+        if let timing {
+            record("wait", timing.frame.wait)
+            record("scan", timing.frame.scan)
+            record("ocr", timing.frame.ocr)
+            record("stability", timing.stability)
+            if let dispatched { record("checks", timing.checksFrom.duration(to: dispatched)) }
+        }
+        record("total", elapsed)
+        record("queue", queue)
+        if pause > .zero { record("pause", pause) }
         let active = elapsed - queue - pause
         if cachedUnits > 0 {
-            latency["cache", default: Series()].add(active)
+            record("cache", active)
         } else {
-            latency["live", default: Series()].add(active)
+            record(device ? "device" : "live", active)
             if let first, let buffer, pause == .zero {
-                latency["local", default: Series()].add(active - buffer)
-                latency["ttfb", default: Series()].add(first)
-                latency["buffer", default: Series()].add(buffer - first)
+                record("local", active - buffer)
+                record("ttfb", first)
+                record("buffer", buffer - first)
             }
         }
+    }
+
+    private mutating func record(_ key: String, _ value: Duration) {
+        latency[key, default: Series()].add(value)
+        last[key] = max(0, Int(value / .milliseconds(1)))
+    }
+
+    static let labels = [("wait","ожидание кадра"), ("scan","разбор"), ("ocr","Vision"),
+                         ("stability","стабилизация"), ("queue","очередь"), ("checks","проверки"),
+                         ("ttfb","первые данные"), ("buffer","буфер"), ("pause","пауза")]
+
+    var explanation: String {
+        guard let total = last["total"] else { return "Нет замеров до плеера" }
+        let stages = Self.labels.compactMap { key, name in last[key].map { "\(name) \($0)" } }
+        return "\(lastSource) · кадр → плеер \(total) мс\n" + stages.joined(separator: " · ") + " мс"
+    }
+
+    var trend: String {
+        let levels = Array("▁▂▃▄▅▆▇█")
+        return String((latency["total"]?.values ?? []).suffix(24).map { levels[min(7, $0 / 400)] })
     }
 
     var summary: [String] {
         let total = latency["total"]?.summary ?? [:]
         let measure = total["mean"].map {
-            "средняя \($0) мс · p50 \(total["p50"]!) · p95 \(total["p95"]!) · макс. \(total["max"]!) · дольше 1,5 с \(total["slow"]!) из \(total["count"]!)"
+            "средняя \($0) мс · p50 \(total["p50"]!) · p90 \(total["p90"]!) · дольше 2 с \(total["over2s"]!) · p95 \(total["p95"]!) · макс. \(total["max"]!) · дольше 1,5 с \(total["slow"]!) из \(total["count"]!)"
         } ?? "нет замеров"
         var lines = ["Сеанс · стартов \(starts) · запросов \(requests) · кэш \(hits) · сэкономлено \(saved) симв.",
                      "Кадр → плеер · \(measure)",
                      "Возможные пропуски · \(rejected) (эпизоды отказа OCR/фильтра от 300 мс)"]
-        let stages = [("local","до POST"), ("ttfb","первые данные"), ("buffer","буфер"),
-                      ("queue","очередь"), ("pause","пауза"), ("live","синтез"), ("cache","кэш")]
+        let stages = Self.labels + [("local","до POST"), ("live","синтез"), ("cache","кэш"), ("device","macOS")]
         let means = stages.compactMap { key, name in
             latency[key]?.summary["mean"].map { "\(name) \($0) мс" }
         }
@@ -78,6 +117,7 @@ struct SessionStats {
 
     func json(_ usage: Usage?, limit: Int?) throws -> String {
         var result: [String: Any] = ["version": 1, "starts": starts, "requests": requests,
+            "languages": startsByLanguage, "deviceStarts": deviceStarts, "lastMs": last,
             "cacheHits": hits, "savedUnits": saved, "rejectionEpisodes": rejected,
             "latencyMs": latency.mapValues(\.summary), "usage": NSNull()]
         if let usage {

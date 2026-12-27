@@ -51,3 +51,10 @@ extension Offline: Accounting {
 
     nonisolated func settle(id: String, outcome: Outcome, reported: Int?) throws { throw SpeechError.denied }
 }
+
+extension SpeechController {
+    @MainActor package static func offline(player: any Player) -> SpeechController {
+        SpeechController(transport: Offline(), keys: Offline(), ledger: Offline(), player: player,
+                         now: { .seconds(ProcessInfo.processInfo.systemUptime) })
+    }
+}

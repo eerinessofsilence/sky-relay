@@ -12,7 +12,7 @@ import VoiceControl
 
     static func start(_ desk: VoiceDesk, localOnly: Bool, once: Bool, newOnly: Bool = false) throws {
         guard !desk.qaActive, !desk.reviewing, desk.mode == .off,
-              localOnly || (desk.live?.configured == true) else { throw SpeechError.denied }
+              localOnly || desk.canStartSpeech else { throw SpeechError.denied }
         desk.stop()
         desk.singlePending = once
         desk.newOnly = newOnly
@@ -52,7 +52,7 @@ import VoiceControl
                            do { return try await reader.validate(once: once, force: true) }
                            catch { reader.close(); return false }
                        }, current: { reader.isCurrent },
-                       arrival: { reader.newFrameAt }, rejected: { reader.rejected }, read: { try await reader.read(once: once) })
+                       arrival: { reader.newFrameAt }, timing: { reader.timing }, rejected: { reader.rejected }, read: { try await reader.read(once: once) })
                 }
             } catch {
                 guard desk.workflowID == id else { return }
@@ -84,10 +84,12 @@ import VoiceControl
                        attach: @MainActor (CaptionQueue) async throws -> Void) async throws {
         let continuous = !localOnly && !once
         if continuous {
-            let usage = await desk.live?.snapshot()
-            guard id == desk.workflowID, !Task.isCancelled else { return }
-            guard let usage else { desk.pause(.storage); return }
-            if usage.lastUnsettled { desk.newOnly = true }
+            if !desk.startsLocally {
+                let usage = await desk.live?.snapshot()
+                guard id == desk.workflowID, !Task.isCancelled else { return }
+                guard let usage else { desk.pause(.storage); return }
+                if usage.lastUnsettled { desk.newOnly = true }
+            }
             guard desk.beginAutomatic(expected: id, hopeOnly: false) else { throw CaptureProblem.changed }
         }
         let queue = CaptionQueue(newOnly: desk.newOnly, latestOnly: desk.latestOnly)
@@ -139,10 +141,16 @@ import VoiceControl
                       revalidate: @MainActor () async -> Bool = { true },
                       current: @MainActor () -> Bool = { true },
                       arrival: @MainActor () -> ContinuousClock.Instant? = { nil },
+                      timing: @MainActor () -> FrameTiming = { FrameTiming() },
                       rejected: @MainActor () -> [CGRect] = { [] },
                       read: @MainActor () async throws -> [Caption]) async throws {
         if !localOnly && !desk.automatic {
             guard desk.beginAutomatic(expected: id, hopeOnly: false, once: once) else { throw CaptureProblem.changed }
+        }
+        if !localOnly {
+            queue.compare = { [weak desk] actual, fast, aggressive in
+                desk?.benchmark.record(actual: actual, fast: fast, aggressive: aggressive)
+            }
         }
         let start = ContinuousClock.now
         let version = desk.pauseVersion
@@ -184,9 +192,10 @@ import VoiceControl
                 let observed = start.duration(to: arrival() ?? frameStart)
                 if !desk.busy { queue.playbackFinished() }
                 queue.latestOnly = desk.latestOnly
-                let item = queue.observe(captions, at: observed, rejected: skipped)
+                let item = queue.observe(captions, at: observed, rejected: skipped, timing: timing())
                 let replacing = desk.continuous && desk.busy && desk.canInterrupt && (queue.canReplacePlayback || queue.latestOnly)
                 if let item, !desk.busy || replacing, !desk.waitingForOutput {
+                    let checksFrom = ContinuousClock.now
                     select(item.caption)
                     guard try await validate() else { throw Status.stale }
                     guard id == desk.workflowID, verified(), !Task.isCancelled else { throw CaptureProblem.changed }
@@ -209,6 +218,8 @@ import VoiceControl
                     guard id == desk.workflowID else { return }
                     desk.candidateStart = start.advanced(by: item.since)
                     desk.queuedTime = observed - item.readyAt
+                    desk.captionTiming = CaptionTiming(frame: item.timing, stability: item.readyAt - item.since,
+                                                       checksFrom: checksFrom)
                     if await desk.speakCaption(item.caption.reply, expected: id, replacing: replacing,
                                                revalidate: revalidate, current: current, verified: verified) {
                         queue.delivered(item)

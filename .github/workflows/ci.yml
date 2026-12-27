@@ -35,6 +35,7 @@ jobs:
         run: |
           swift run -c release --skip-build reply-probe
           swift run -c release --skip-build voice-budget
+          swift run -c release --skip-build sky-relay-demo --silent
           python3 -I -B Packaging/check_hook.py
       - name: Проверить пакет и подпись ad hoc
         run: Packaging/build-app.sh --candidate

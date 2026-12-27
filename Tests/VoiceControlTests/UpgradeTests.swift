@@ -94,3 +94,70 @@ import TurnSignal
         #expect(ms["ttfb"]?["mean"] == 200 && ms["buffer"]?["max"] == 250)
     }
 }
+
+extension UpgradeTests {
+    @Test func v14CliConfigurationAndDiagnostics() throws {
+        let r = try Rig()
+        defer { r.clean() }
+        let d = r.desk
+        #expect(d.engine == .elevenlabs)
+        for name in ["engine-local", "engine-elevenlabs", "engine-auto", "explain", "benchmark", "monitor"] {
+            _ = try d.execute(Command(name, input: Data()))
+        }
+        #expect(r.fresh().engine == .auto && d.startsLocally)
+        for name in ["engine-other", "replay-0", "replay-017", "replay-1--slow", "dictionary"] {
+            #expect(throws: SpeechError.denied) { try Command(name, input: Data()) }
+        }
+        #expect(try Command("replay-2-slow", input: Data()) == .history(2, true))
+        #expect(try Command("replay-slow", input: Data()) == .history(1, true))
+        let add = try Command("dictionary", input: JSONEncoder().encode(["add", "Skydive", "Скайдайв"]))
+        _ = try d.execute(add)
+        #expect(try r.fresh().execute(.dictionary(["list"])).contains("Скайдайв"))
+        for name in ["monitor", "explain", "stats-json", "status", "benchmark"] {
+            let report = try d.execute(Command(name, input: Data()))
+            #expect(!report.contains("Скайдайв"))
+        }
+        _ = try d.execute(.dictionary(["remove", "Skydive"]))
+        #expect(try d.dictionary.words.isEmpty)
+        #expect(throws: SpeechError.denied) { try d.execute(.dictionary(["add", "не", "да"])) }
+    }
+
+    @Test func v14OverlappingTimingsAndTarget() throws {
+        var stats = SessionStats()
+        let now = ContinuousClock.now
+        let timing = CaptionTiming(frame: FrameTiming(wait: .milliseconds(16), scan: .milliseconds(120),
+            ocr: .milliseconds(85)), stability: .milliseconds(360), checksFrom: now)
+        for i in 1...10 {
+            stats.started(elapsed: .milliseconds(i == 10 ? 3200 : 2000), queue: .milliseconds(40), cachedUnits: 0,
+                first: .milliseconds(300), buffer: .milliseconds(410), language: .english,
+                timing: timing, dispatched: now.advanced(by: .milliseconds(43)))
+        }
+        let json = try stats.json(nil, limit: nil)
+        let fields = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let series = try #require(fields["latencyMs"] as? [String: [String: Int]])
+        #expect(series["total"]?["p90"] == 2000 && series["total"]?["over2s"] == 1)
+        #expect(stats.last["checks"] == 43 && stats.last["ocr"] == 85 && stats.last["buffer"] == 110)
+        #expect(stats.last["wait"] == 16 && stats.last["scan"] == 120 && stats.last["stability"] == 360)
+        #expect(json.utf8.count < 8190)
+    }
+}
+
+extension UpgradeTests {
+    @Test func monitorKeysOnlyControlSelectedActions() throws {
+        var commands = [String]()
+        var keys: [Int32] = [112, 80, 78, 114, 113]
+        var lines = [String]()
+        let status = try CLI.runPanel(interactive: true, request: { action in
+            commands.append(action)
+            return action == "skip" ? "1" : "0 ready"
+        }, read: { keys.removeFirst() }, write: { lines.append($0) })
+        #expect(status == 0 && keys.isEmpty)
+        #expect(commands == ["monitor", "toggle", "monitor", "toggle", "monitor", "skip", "monitor", "replay", "monitor"])
+        #expect(lines.contains { $0.contains("недоступно") })
+        var snapshot = ""
+        let once = try CLI.runPanel(interactive: false, request: { _ in "0 Состояние" },
+                                    read: { Issue.record("Ожидание ввода в канале"); return -1 },
+                                    write: { snapshot += $0 })
+        #expect(once == 0 && snapshot == "Состояние\n")
+    }
+}

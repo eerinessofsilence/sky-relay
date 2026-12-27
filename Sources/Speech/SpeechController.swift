@@ -10,6 +10,11 @@ import ReplyRecognition
     package private(set) var warnings = Set<Scope>()
     package var busy: Bool { token != nil }
     package var canReplay: Bool { !outputSuspended && !busy && replayData != nil }
+    private var replayFinished: (() -> Void)?
+    private var refusal: ((SpeechError) -> Void)?
+    private var checkDevice: (() -> Bool)?
+    package private(set) var deviceSpeech = false
+    package private(set) var repeating = false
     private var requestStart: Duration?
     package private(set) var sentAt: ContinuousClock.Instant?
     package private(set) var firstPacket: Duration?
@@ -110,6 +115,7 @@ import ReplyRecognition
     /// Пропускаем звук, уже начатый POST принимаем до подтверждения расхода.
     package func skip() {
         guard busy else { return }
+        if deviceSpeech { clearOperation(); return }
         skipping = true
         outputVersion &+= 1
         completedAudio = nil
@@ -125,6 +131,8 @@ import ReplyRecognition
     package func stop() {
         outputSuspended = false
         cacheHit = false
+        deviceSpeech = false
+        checkDevice = nil
         requestStart = nil
         sentAt = nil
         firstPacket = nil
@@ -143,6 +151,10 @@ import ReplyRecognition
 
     private func clearOperation() {
         token = nil
+        repeating = false
+        replayFinished?()
+        replayFinished = nil
+        refusal = nil
         skipping = false
         retainAudio = true
         settlementPending = false
@@ -162,9 +174,14 @@ import ReplyRecognition
     }
 
     private func fail(_ reason: SpeechError) {
-        if reason == .key || reason == .http(401) || reason == .http(403) { credentialsBlocked = true }
+        switch reason {
+        case .key, .http(401), .http(403), .provider(401, _), .provider(403, _): credentialsBlocked = true
+        default: break
+        }
+        let fallback = firstPacket == nil && firstBuffer == nil && !skipping ? refusal : nil
         pause()
         error = reason
+        fallback?(reason)
     }
 
     private func validate(_ approval: Approval) throws {
@@ -188,9 +205,10 @@ import ReplyRecognition
     }
 
     func tick() {
-        guard let approval else { return }
+        guard approval != nil || checkDevice != nil else { return }
         do {
-            try validate(approval)
+            if let approval { try validate(approval) }
+            if checkDevice?() == false { throw SpeechError.denied }
             if let deadline, now() >= deadline { throw SpeechError.timeout }
             if let playbackDeadline, !outputSuspended, now() >= playbackDeadline {
                 throw SpeechError.player
@@ -212,22 +230,24 @@ import ReplyRecognition
     }
 
     /// Каждая проба требует отдельного вызова. Очередь и переход к другой модели исключены.
-    package func speakApproved(cache: CaptionAudioCache? = nil, started: ((Bool) -> Void)? = nil,
+    package func speakApproved(cache: CaptionAudioCache? = nil, dictionary: Pronunciation = .empty,
+                               refusal: ((SpeechError) -> Void)? = nil, started: ((Bool) -> Void)? = nil,
                                revalidate: @MainActor () async -> Bool = { true },
                                current: @MainActor () -> Bool = { true }) async throws {
         guard let approval, !busy else { throw SpeechError.denied }
-        let order = try Order(approved: approval, now: now())
+        let order = try Order(approved: approval, now: now(), dictionary: dictionary)
+        self.refusal = refusal
         firstAudio = started
         if let cache, approval.captionNumber != nil, approval.session.deadline == nil {
             try check(order, approval)
             let key = CaptionAudioCache.Key(text: order.text, voice: order.voice, language: order.language)
+            completedAudio = { [weak cache] in cache?.store($0, for: key) }
             if let pcm = cache.lookup(key) {
-                guard current() else { firstAudio = nil; return }
+                guard current() else { firstAudio = nil; completedAudio = nil; return }
                 cacheHit = true
                 try play(pcm)
                 return
             }
-            completedAudio = { [weak cache] in cache?.store($0, for: key) }
         }
         try await send(order, approval, revalidate: revalidate, current: current)
     }
@@ -297,6 +317,16 @@ import ReplyRecognition
             if reserved {
                 do { try await settleUnsent(id) }
                 catch { reason = .storage }
+            }
+            // Получение ключа могло задержаться. Ещё не отправленную устаревшую
+            // плашку нельзя озвучивать и через запасной движок.
+            if reason == .key, refusal != nil, op == token, !Task.isCancelled {
+                let valid = await revalidate()
+                guard op == token, !Task.isCancelled else { throw SpeechError.interrupted }
+                if !valid || !current() {
+                    clearOperation()
+                    return
+                }
             }
             if op == token {
                 if reason == .duplicate { clearOperation() }
@@ -375,6 +405,7 @@ import ReplyRecognition
         }
         while buffers < 3, let block = try pcm.next(final: ended, device: device != nil) {
             if let approval { try validate(approval) }
+            if checkDevice?() == false { throw SpeechError.denied }
             buffers += 1
             let size = block.count
             scheduledBytes += size
@@ -442,9 +473,59 @@ import ReplyRecognition
         try play(samples.withUnsafeBytes { Data($0) })
     }
 
+    package typealias Renderer = @MainActor @Sendable (String, SpokenLanguage) async throws -> Data
+
+    package func speakDevice(_ line: LiveLine, dictionary: Pronunciation, cache: CaptionAudioCache?,
+                             render: @escaping Renderer, verified: @escaping () -> Bool,
+                             started: @escaping (Bool) -> Void) throws {
+        guard verified() else { throw SpeechError.denied }
+        let text = try dictionary.apply(line.text)
+        guard text.utf16.count <= 500 else { throw SpeechError.length }
+        stop()
+        error = nil
+        warnings = []
+        mode = .local
+        deviceSpeech = true
+        checkDevice = verified
+        firstAudio = started
+        watch()
+        let key = CaptionAudioCache.Key(text: text, voice: nil, language: line.language.rawValue)
+        if let cache {
+            completedAudio = { [weak cache] in cache?.store($0, for: key) }
+            if let hit = cache.lookup(key) {
+                cacheHit = true
+                try play(hit)
+                return
+            }
+        }
+        let op = UUID()
+        token = op
+        let task = Task { [weak self] in
+            do {
+                let data = try await render(text, line.language)
+                guard let self, self.token == op, !Task.isCancelled else { return }
+                guard verified() else { throw SpeechError.denied }
+                try self.play(data)
+            } catch {
+                if self?.token == op { self?.fail(error as? SpeechError ?? .player) }
+            }
+        }
+        cancel = { task.cancel() }
+    }
+
+    package func replayClip(_ data: Data, finished: @escaping () -> Void) throws {
+        guard !outputSuspended, !busy, mode == .online || deviceSpeech else { throw SpeechError.denied }
+        if let approval { try validate(approval) }
+        repeating = true
+        replayFinished = finished
+        retainAudio = false
+        try play(data)
+    }
+
     package func replay() throws {
         guard !outputSuspended, !busy, let replayData, mode == .online || mode == .local else { throw SpeechError.denied }
         if let approval { try validate(approval) }
+        repeating = true
         try play(replayData)
     }
 

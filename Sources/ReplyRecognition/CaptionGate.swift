@@ -1,7 +1,6 @@
-import ReplyRecognition
 import Foundation
 
-struct CaptionGate {
+package struct CaptionGate {
     let hopeOnly: Bool
     private struct Candidate: Equatable {
         let text: String
@@ -9,24 +8,28 @@ struct CaptionGate {
         let pattern: Int?
     }
     private var pending: Candidate?
-    private(set) var since = Duration.zero
+    package private(set) var since = Duration.zero
     private var revisionDelay = Duration.zero
+    package var threshold: Duration? {
+        guard let pending, let base = Self.stability(for: pending.text) else { return nil }
+        return max(base, revisionDelay)
+    }
     private var previousPanels = Set<Int>()
     private var spoken = Set<String>()
 
-    init(hopeOnly: Bool) { self.hopeOnly = hopeOnly }
+    package init(hopeOnly: Bool) { self.hopeOnly = hopeOnly }
 
-    mutating func resetCandidate() {
+    package mutating func resetCandidate() {
         pending = nil
     }
 
-    static func key(_ text: String) -> String {
+    package static func key(_ text: String) -> String {
         var key = text
         while let last = key.last, ".!?".contains(last) { key.removeLast() }
         return key
     }
 
-    mutating func ready(_ caption: Caption, at now: Duration, canSend: Bool = true) -> Bool {
+    package mutating func ready(_ caption: Caption, at now: Duration, canSend: Bool = true) -> Bool {
         previousPanels.formUnion(caption.history)
         guard !previousPanels.contains(caption.pattern) else {
             resetCandidate()
@@ -36,7 +39,7 @@ struct CaptionGate {
                      canSend: canSend, pattern: caption.pattern)
     }
 
-    mutating func ready(_ text: String, bounds: CGRect, at now: Duration,
+    package mutating func ready(_ text: String, bounds: CGRect, at now: Duration,
                         canSend: Bool = true, pattern: Int? = nil) -> Bool {
         // Сравнение без конечного знака только для защиты от повторной оплаты.
         // Провайдер получает исходную строку без добавления пунктуации.
@@ -84,7 +87,7 @@ struct CaptionGate {
         "and", "or", "but", "the", "to", "of", "for", "with", "from", "is", "are"
     ]
 
-    static func stability(for text: String) -> Duration? {
+    package static func stability(for text: String) -> Duration? {
         guard !text.hasSuffix(".."), !text.hasSuffix("…"), let last = text.last else { return nil }
         for (open, close) in [("(", ")"), ("[", "]"), ("«", "»"), ("“", "”")] {
             guard text.components(separatedBy: open).count == text.components(separatedBy: close).count

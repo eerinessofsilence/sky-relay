@@ -6,8 +6,15 @@ bin="$app/Contents/MacOS/skydive-voice"
 
 help() {
   cat <<'HELP'
+skydive --demo [--silent]     Синтетические ответы без Skydive и сети
+skydive --engine elevenlabs|local|auto   Выбор синтеза при выключенном чтении
+skydive --dictionary add Слово Произношение | remove Слово | list | clear
+skydive --monitor     Панель сеанса, P пауза, N пропуск, R повтор, Q выход из панели
+skydive --explain     Последний результат и этапы до плеера
+skydive --benchmark   Сравнить ожидание готовности на уже обработанных кадрах
+skydive --replay [1…16] [--slow]   Номер от последнего, замедленный повтор
 skydive --check       Проверить плашку Skydive локально, до 30 с, без отправки
-skydive --on          Озвучивать видимые и новые ответы через ElevenLabs до --off
+skydive --on          Озвучивать видимые и новые ответы до --off
 skydive --new-only    Включить, пропустив уже видимые ответы
 skydive --queue sequential|latest   Очередь или только последний ответ
 skydive --output headphones|any     Наушники или любой начальный выход
@@ -22,10 +29,9 @@ skydive --watch       Показывать изменения состояния
 skydive --stats --json   Статистика текущего процесса в JSON
 skydive --hotkeys on|off|status     ⌃⌥⌘ P / N / R / S
 skydive --codex on|off|status       Локальный сигнал завершения хода Codex
-skydive --once        Озвучить один ответ через ElevenLabs и остановиться
+skydive --once        Озвучить один ответ и остановиться
 skydive --limit 120   Месячный лимит символов от 1 до 150000
 skydive --off         Остановить захват и звук (также --stop)
-skydive --replay      Повторить последний звук из памяти
 skydive --volume 35   Громкость голоса от 0 до 100
 skydive --speed 1.2   Темп от 0.5 до 2.0, обычный 1.0
 skydive --pause       Приостановить чтение и звук в режиме --on
@@ -41,6 +47,22 @@ HELP
 }
 case "${1:-}" in
   ""|--help|-h) help; exit 0 ;;
+  --demo)
+    shift
+    case "$#:$*" in "0:"|"1:--silent"|"1:--render-only") ;; *) exit 64 ;; esac
+    exec swift run -c release sky-relay-demo "$@" ;;
+  --dictionary)
+    shift
+    case "$#:${1:-}" in 1:list|1:clear|2:remove|3:add) ;; *) exit 64 ;; esac
+    cmd=dictionary ;;
+  --engine)
+    [ "$#" -eq 2 ] || exit 64
+    case "$2" in elevenlabs|local|auto) cmd="engine-$2" ;; *) exit 64 ;; esac ;;
+  --replay)
+    shift
+    cmd=replay
+    case "${1:-}" in [1-9]|1[0-6]) cmd="replay-$1"; shift ;; esac
+    case "$#:$*" in "0:") ;; "1:--slow") cmd="$cmd-slow" ;; *) exit 64 ;; esac ;;
   --setup)
     [ "$#" -eq 1 ] || exit 64
     cmd=setup ;;
@@ -65,7 +87,7 @@ case "${1:-}" in
     case "${2:-}" in [0-9]|[1-9][0-9]|100) ;; *) help >&2; exit 64 ;; esac
     [ "$#" -eq 2 ] || exit 64
     cmd="${1#--}-$2" ;;
-  --on|--once|--off|--check|--access|--status|--new-only|--skip|--doctor|--version|--voices|--watch|--cache-clear|--pause|--resume|--usage|--stop|--replay|--quit)
+  --on|--once|--off|--check|--access|--status|--new-only|--skip|--doctor|--version|--voices|--watch|--cache-clear|--pause|--resume|--usage|--stop|--monitor|--explain|--benchmark|--quit)
     [ "$#" -eq 1 ] || exit 64
     cmd=${1#--}
     case "$cmd" in on) cmd=listen ;; off) cmd=stop ;; esac ;;
@@ -73,13 +95,23 @@ case "${1:-}" in
 esac
 if [ ! -x "$bin" ]; then echo "Нужна сборка Packaging/build-app.sh" >&2; exit 69; fi
 case "$cmd" in
-  check|listen|once|new-only|limit-*|access|volume-*|speed-*|stats|stats-json|autostart-*|usage|doctor|voices|output-*|queue-*|hotkeys-on|codex-on)
+  engine-*|dictionary|check|listen|once|new-only|limit-*|access|volume-*|speed-*|stats|stats-json|autostart-*|usage|doctor|voices|output-*|queue-*|hotkeys-on|codex-on)
     if ! "$bin" status >/dev/null; then
-      open -g "$app"
+      if ! error=$(open -g "$app" 2>&1); then
+        case "$error" in
+          *"error -600."|*"error -600")
+            sleep 0.25
+            if ! "$bin" status >/dev/null; then open -g "$app"; fi ;;
+          *) printf '%s\n' "$error" >&2; exit 69 ;;
+        esac
+      fi
+      ready=no
       for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        if "$bin" status >/dev/null; then break; fi
+        if "$bin" status >/dev/null; then ready=yes; break; fi
         sleep 0.2
       done
+      if [ "$ready" != yes ]; then echo "Сервис не готов, команда не отправлена" >&2; exit 69; fi
     fi ;;
 esac
+if [ "$cmd" = dictionary ]; then exec "$bin" dictionary "$@"; fi
 exec "$bin" "$cmd"

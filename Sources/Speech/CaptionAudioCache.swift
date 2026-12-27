@@ -5,11 +5,21 @@ import Foundation
 @MainActor package final class CaptionAudioCache {
     struct Key: Equatable {
         let text: String
-        let voice: Voice
+        let voice: Voice?
         let language: String?
     }
 
     private var entries: [(Key, Data)] = []
+    private var history = [Key]()
+
+    package func recent(_ number: Int) -> (Data, SpokenLanguage)? {
+        guard (1...16).contains(number), number <= history.count else { return nil }
+        let key = history[history.count - number]
+        guard let language = SpokenLanguage(rawValue: key.language ?? ""),
+              let data = entries.first(where: { $0.0 == key })?.1 else { return nil }
+        return (data, language)
+    }
+
     private let capacity = 12 * 1024 * 1024
     private var bytes = 0
     package init() {}
@@ -27,9 +37,13 @@ import Foundation
             bytes -= entries.remove(at: i).1.count
         }
         while entries.count >= 16 || bytes + data.count > capacity {
-            bytes -= entries.removeFirst().1.count
+            let removed = entries.removeFirst()
+            bytes -= removed.1.count
+            history.removeAll { $0 == removed.0 }
         }
         bytes += data.count
         entries.append((key, data))
+        if history.count == 16 { history.removeFirst() }
+        history.append(key)
     }
 }

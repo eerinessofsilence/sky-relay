@@ -57,10 +57,36 @@ with tempfile.TemporaryDirectory() as work:
              "--volume-ru 0": "volume-ru-0", "--watch": "watch", "--doctor": "doctor",
              "--skip": "skip", "--queue latest": "queue-latest", "--codex on": "codex-on",
              "--hotkeys status": "hotkeys-status", "--output headphones": "output-headphones",
+             "--engine local": "engine-local", "--engine auto": "engine-auto", "--monitor": "monitor",
+             "--explain": "explain", "--benchmark": "benchmark", "--replay --slow": "replay-slow",
+             "--replay 2 --slow": "replay-2-slow", "--dictionary add ABC Эй": "dictionary",
              "--voices": "voices", "--cache-clear": "cache-clear"}
     for args, expected in cases.items():
         assert subprocess.check_output([cli, *args.split()], env=env).decode().strip() == expected, args
-    for args in ["--speed-ru 3", "--volume-en -1", "--off x", "--stats --verbose", "--output speaker",
+    for args in ["--engine invalid", "--dictionary", "--replay 17", "--replay 2 x", "--demo x",
+                 "--speed-ru 3", "--volume-en -1", "--off x", "--stats --verbose", "--output speaker",
                  "--queue unknown", "--codex enable", "--limit 150001", "--hotkeys"]:
         assert subprocess.run([cli, *args.split()], env=env, capture_output=True).returncode == 64, args
-print("Версии, локальные ссылки, файлы и 24 сценария CLI проверены")
+    stub.write_text("""#!/bin/sh
+if [ "$1" = status ]; then test -f ready; exit $?; fi
+echo "$1" >> requests
+""")
+    fake_open.write_text("""#!/bin/sh
+echo launch >> attempts
+if [ ! -f failed ]; then
+    touch failed
+    echo "_LSOpenURLsWithCompletionHandler() failed with error -600." >&2
+    exit 1
+fi
+touch ready
+""")
+    result = subprocess.run([cli, "--on"], env=env, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert (Path(work) / "requests").read_text().splitlines() == ["listen"]
+    assert len((Path(work) / "attempts").read_text().splitlines()) == 2
+    (Path(work) / "ready").unlink()
+    fake_open.write_text("#!/bin/sh\necho launch >> attempts\nexit 1\n")
+    assert subprocess.run([cli, "--on"], env=env, capture_output=True).returncode != 0
+    assert len((Path(work) / "attempts").read_text().splitlines()) == 3
+    assert (Path(work) / "requests").read_text().splitlines() == ["listen"]
+print("Версии, локальные ссылки, файлы и CLI проверены")

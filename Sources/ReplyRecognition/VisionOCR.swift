@@ -7,6 +7,16 @@ struct Line {
     let box: CGRect
 }
 
+/// Измеритель ограничен синхронным разбором одного кадра, включая повторные проходы.
+package final class VisionTiming: @unchecked Sendable {
+    @TaskLocal package static var current: VisionTiming?
+    private let lock = NSLock()
+    private var total = Duration.zero
+    package init() {}
+    package var elapsed: Duration { lock.withLock { total } }
+    fileprivate func add(_ time: Duration) { lock.withLock { total += time } }
+}
+
 struct VisionOCR {
     enum Failure: Error { case unavailable, unreadable }
 
@@ -16,6 +26,8 @@ struct VisionOCR {
 
     static func read(_ image: CGImage, correction: Bool) throws -> [Line] {
         guard !Thread.isMainThread else { throw Failure.unavailable }
+        let start = ContinuousClock.now
+        defer { VisionTiming.current?.add(start.duration(to: .now)) }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         let languages = ["ru-RU", "en-US"]

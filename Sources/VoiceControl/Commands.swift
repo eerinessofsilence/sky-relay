@@ -6,6 +6,8 @@ import Speech
 package enum LoginItemError: Error { case unconfirmed }
 
 enum Command: Equatable, Sendable {
+    case engine(Engine), dictionary([String]), history(Int, Bool)
+    case explain, benchmark, monitor, toggle
     case status, usage, stop, test, check, listen, once, access, quit, replay
     case volume(Int), limit(Int), speed(Int)
     case stats, pause, resume, autostart(Bool?)
@@ -15,7 +17,7 @@ enum Command: Equatable, Sendable {
     case voiceSpeed(SpokenLanguage, Int), voiceVolume(SpokenLanguage, Int)
 
     init(_ name: String, input: Data) throws {
-        guard input.isEmpty || name == "notify" else { throw SpeechError.denied }
+        guard input.isEmpty || name == "notify" || name == "dictionary" else { throw SpeechError.denied }
         for language in SpokenLanguage.allCases {
             for property in ["speed", "volume"] {
                 let prefix = "\(property)-\(language.rawValue)-"
@@ -32,6 +34,23 @@ enum Command: Equatable, Sendable {
             }
         }
         switch name {
+        case "benchmark": self = .benchmark
+        case "explain": self = .explain
+        case "monitor": self = .monitor
+        case "toggle": self = .toggle
+        case "dictionary":
+            guard input.count <= 512, let args = try? JSONDecoder().decode([String].self, from: input),
+                  !args.isEmpty, args.count <= 3 else { throw SpeechError.denied }
+            self = .dictionary(args)
+        case let value where value.hasPrefix("engine-"):
+            guard let engine = Engine(rawValue: String(value.dropFirst(7))) else { throw SpeechError.denied }
+            self = .engine(engine)
+        case "replay-slow": self = .history(1, true)
+        case let value where value.hasPrefix("replay-"):
+            let slow = value.hasSuffix("-slow")
+            let digits = value.dropFirst(7).dropLast(slow ? 5 : 0)
+            guard let n = Int(digits), String(n) == digits, (1...16).contains(n) else { throw SpeechError.denied }
+            self = .history(n, slow)
         case "doctor": self = .doctor
         case "watch": self = .watch
         case "voices": self = .voices
@@ -110,15 +129,26 @@ enum Command: Equatable, Sendable {
 extension VoiceDesk {
     func execute(_ command: Command) throws -> String {
         switch command {
-        case .stats, .usage, .statsJSON, .doctor:
-            return try report(command, usage: try? live?.usage())
+        case .engine(let choice):
+            guard mode == .off, !reviewing else { throw SpeechError.denied }
+            defaults.set(choice.rawValue, forKey: "engine")
+            return "Синтез · " + choice.rawValue
+        case .dictionary(let args): return try updateDictionary(args)
+        case .benchmark: return benchmark.report
+        case .explain:
+            return [providerMessage, reason?.rawValue, stage, diagnostic, recognition?.rawValue, stats.explanation]
+                .compactMap { $0 }.joined(separator: "\n")
+        case .toggle: return try execute(suspended ? .resume : .pause)
+        case .history(let n, let slow): try repeatAudio(n, slow: slow)
+        case .stats, .usage, .statsJSON, .doctor, .monitor:
+            return try report(command, usage: engine == .local && command != .usage ? nil : try? live?.usage())
         case .watch:
             return [activeLabel, reason?.rawValue, stage, diagnostic, recognition?.rawValue, latency,
                     "стартов \(stats.starts) · POST \(stats.requests) · кэш \(stats.hits)"]
                 .compactMap { $0 }.joined(separator: " · ")
         case .voices: return voices
         case .skip:
-            guard continuous, busy, speech.sentAt != nil || speech.cacheHit else { throw SpeechError.denied }
+            guard continuous, busy, speech.sentAt != nil || speech.cacheHit || speech.deviceSpeech || speech.repeating else { throw SpeechError.denied }
             speech.skip()
             return "Звук пропущен · отправленный запрос учитывается"
         case .clearCache:
@@ -167,7 +197,7 @@ extension VoiceDesk {
                     continuous ? "До skydive --off" : automatic ? "Осталось \(secondsLeft) с" : reading ? "Тестовые кадры активны" : "Нет источника",
                     limitWarning ? "Достигнуто 80% лимита" : nil,
                     libraryReady ? "Сигналы готовы" : nil,
-                    qaActive ? "QA активен" : nil, liveActive ? "ElevenLabs" : "Синтез отключён"].compactMap { $0 }.joined(separator: " · ")
+                    qaActive ? "QA активен" : nil, liveActive ? engineLabel : "Синтез отключён · " + engine.rawValue].compactMap { $0 }.joined(separator: " · ")
         case .access:
             guard let permission, mode == .off, !reviewing else { throw SpeechError.denied }
             return permission(true) ? "Доступ есть" : "Подтвердите доступ macOS и перезапустите сервис"
@@ -182,7 +212,7 @@ extension VoiceDesk {
             guard let startCaptions, !qaActive, mode == .off, !reviewing else { throw SpeechError.denied }
             guard permission?(false) == true else { throw ControlError.permission }
             if command != .check && live != nil {
-                guard live?.configured == true else { throw ControlError.profile }
+                guard canStartSpeech else { throw ControlError.profile }
                 guard SpokenLanguage.allCases.contains(where: { setting("volume", $0) > 0 }) else { throw ControlError.muted }
             }
             newOnly = command == .newOnly
@@ -194,8 +224,7 @@ extension VoiceDesk {
             stop()
             quit()
         case .replay:
-            guard canReplay, routeReady() else { throw SpeechError.denied }
-            replay()
+            try repeatAudio(1, slow: false)
         case let .volume(percent):
             setVolume(percent)
             if let muteWarning { return muteWarning }
@@ -207,9 +236,9 @@ extension VoiceDesk {
     }
 }
 
-private func receive(_ fd: Int32) -> Data? {
-    var bytes = [UInt8](repeating: 0, count: 2048)
-    let length = sv_receive(fd, &bytes, 2048)
+private func receive(_ fd: Int32, capacity: Int = 2048) -> Data? {
+    var bytes = [UInt8](repeating: 0, count: capacity)
+    let length = sv_receive(fd, &bytes, Int32(capacity))
     return length > 0 ? Data(bytes.prefix(Int(length))) : nil
 }
 
@@ -223,7 +252,7 @@ package enum CLI {
     }
 
     package static func run(_ arguments: [String]) -> Int32 {
-        guard arguments.count == 1, let name = arguments.first else {
+        guard let name = arguments.first, arguments.count == 1 || name == "dictionary" else {
             print("Команды: status, stats, usage, check, listen, pause, resume, speed-1.2, autostart-on/off/status, once, limit-1…150000, stop, replay, volume-0…100, access, quit, test, notify")
             return 64
         }
@@ -232,6 +261,10 @@ package enum CLI {
             return 0
         }
         var input = Data()
+        if name == "dictionary" {
+            guard let json = try? JSONEncoder().encode(Array(arguments.dropFirst())) else { return 64 }
+            input = json
+        }
         if name == "notify" {
             var bytes = [UInt8](repeating: 0, count: 513)
             let size = sv_input(&bytes, 513)
@@ -239,6 +272,7 @@ package enum CLI {
             input = Data(bytes.prefix(Int(size)))
         }
         do {
+            if name == "monitor" { return try monitor() }
             if name == "watch" {
                 var last = ""
                 while true {
@@ -253,6 +287,13 @@ package enum CLI {
                 }
             }
             let result = try call(name, input: input, directory: directory)
+            if name == "quit", result.hasPrefix("0 ") {
+                // Дождаться закрытия старого канала до следующего запуска.
+                for _ in 0..<20 {
+                    if (try? call("status", directory: directory)) == nil { break }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
             print(String(result.dropFirst(2)))
             return result.hasPrefix("0 ") ? 0 : 1
         } catch SpeechError.denied {
@@ -270,7 +311,7 @@ package enum CLI {
         guard fd >= 0 else { throw SpeechError.interrupted }
         defer { close(fd) }
         let packet = Data("1 \(DispatchTime.now().uptimeNanoseconds) \(name)\n".utf8) + input
-        guard send(packet, to: fd), let data = receive(fd), let value = String(data: data, encoding: .utf8)
+        guard send(packet, to: fd), let data = receive(fd, capacity: 8192), let value = String(data: data, encoding: .utf8)
         else { throw SpeechError.interrupted }
         return value
     }
@@ -338,7 +379,18 @@ package enum CLI {
                 let packet = await Task.detached { receive(fd) }.value
                 guard let self, !self.closed, let desk, let packet else { return }
                 let result: String
-                do { result = try await "0 " + desk.executeAsync(Command(packet: packet)) }
+                do {
+                    let command = try Command(packet: packet)
+                    // Ответ должен уйти до NSApp.terminate. Закрытый сокет исключает новые команды.
+                    if command == .quit, let quit = desk.quit {
+                        desk.stop()
+                        self.shutdown()
+                        _ = send(Data("0 Готово".utf8), to: fd)
+                        quit()
+                        return
+                    }
+                    result = try await "0 " + desk.executeAsync(command)
+                }
                 catch let error as ControlError { result = "1 " + error.rawValue }
                 catch SpeechError.storage { result = "1 Журнал расходов недоступен" }
                 catch LoginItemError.unconfirmed {

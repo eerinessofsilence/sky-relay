@@ -77,7 +77,7 @@ int sv_accept_turn(int listener) { return accept_peer(listener, 1); }
 
 int sv_send(int fd, const void *bytes, int length) {
     uint32_t size = htonl(length);
-    if (length <= 0 || length > 2048 || send(fd, &size, sizeof(size), 0) != sizeof(size)) return -1;
+    if (length <= 0 || length > 8192 || send(fd, &size, sizeof(size), 0) != sizeof(size)) return -1;
     return send(fd, bytes, length, 0) == length ? 0 : -1;
 }
 
@@ -102,4 +102,45 @@ int sv_input(void *bytes, int capacity) {
         count += (int)n;
     }
     return -1;
+}
+
+#include <termios.h>
+#include <signal.h>
+
+static volatile sig_atomic_t monitor_done;
+static void monitor_interrupt(int signum) { monitor_done = 1; }
+
+// Только отдельный CLI-клиент. Возвращаем терминал в обычный режим даже при Ctrl+C.
+void sv_monitor_interrupts(void) {
+    signal(SIGINT, monitor_interrupt);
+    signal(SIGTERM, monitor_interrupt);
+    signal(SIGHUP, monitor_interrupt);
+}
+
+// Only change the controlling terminal while waiting for a key, never during IPC.
+int sv_monitor_key(void) {
+    if (monitor_done) return -1;
+    struct termios saved, raw;
+    sigset_t blocked, original;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGINT);
+    sigaddset(&blocked, SIGTERM);
+    sigaddset(&blocked, SIGHUP);
+    sigaddset(&blocked, SIGTSTP);
+    if (sigprocmask(SIG_BLOCK, &blocked, &original)) return -1;
+    int result = -1;
+    if (tcgetattr(STDIN_FILENO, &saved) == 0) {
+        raw = saved;
+        raw.c_lflag &= ~(ECHO | ICANON);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 2;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+            unsigned char c;
+            ssize_t n = read(STDIN_FILENO, &c, 1);
+            if (tcsetattr(STDIN_FILENO, TCSANOW, &saved) == 0)
+                result = n < 0 ? -1 : n == 0 ? 0 : c;
+        }
+    }
+    sigprocmask(SIG_SETMASK, &original, NULL);
+    return result;
 }

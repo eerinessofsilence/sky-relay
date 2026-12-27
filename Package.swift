@@ -7,6 +7,7 @@ let package = Package(
     products: [
         .executable(name: "skydive-voice", targets: ["SkydiveVoice"]),
         .executable(name: "sky-relay-hook", targets: ["CodexHook"]),
+        .executable(name: "sky-relay-demo", targets: ["SkyRelayDemo"]),
         .executable(name: "voice-budget", targets: ["VoiceBudget"]),
         .library(name: "ReplyRecognition", targets: ["ReplyRecognition"]),
         .executable(name: "reply-probe", targets: ["ReplyProbe"]),
@@ -23,6 +24,7 @@ let package = Package(
             "VoiceControl", "Speech", "ReplyRecognition", "SyntheticFrames", "SkydiveVoice", "Harness", "TurnSignal"
         ]),
         .target(name: "Speech", dependencies: ["ReplyRecognition"]),
+        .executableTarget(name: "SkyRelayDemo", dependencies: ["VoiceControl", "Speech", "ReplyRecognition", "SyntheticFrames"]),
         .executableTarget(name: "VoiceBudget", dependencies: ["Speech"]),
         .testTarget(name: "SpeechTests", dependencies: ["Speech", "SyntheticFrames"]),
         .target(name: "ReplyRecognition"),

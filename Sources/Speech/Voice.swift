@@ -2,8 +2,8 @@ import Foundation
 import ReplyRecognition
 
 package enum SpeechError: Error, Equatable {
-    case denied, expired, duplicate, sensitive, key, address, storage, length, limit
-    case http(Int), format, timeout, interrupted, player, missingPhrase, invalidManifest
+    case offline, denied, expired, duplicate, sensitive, key, address, storage, length, limit
+    case provider(Int, ProviderCode), http(Int), format, timeout, interrupted, player, missingPhrase, invalidManifest
 }
 
 package enum Model: String, Codable {
@@ -76,13 +76,12 @@ struct Order {
     let created: Duration
     var language: String? = nil
 
-    init(approved approval: Approval, now: Duration) throws {
+    init(approved approval: Approval, now: Duration, dictionary: Pronunciation = .empty) throws {
         guard case let .approved(profile, line, _) = approval.purpose else { throw SpeechError.denied }
-        guard !Privacy.suspect(line.text) else { throw SpeechError.sensitive }
         id = "\(approval.session.id):confirmed" + (approval.captionNumber.map { ":\($0)" } ?? "")
         voice = profile.voice(line.language)
         language = line.language.rawValue
-        text = line.text
+        text = try dictionary.apply(line.text)
         created = now
     }
 

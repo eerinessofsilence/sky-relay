@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import SkydiveVoice
+import ReplyRecognition
 
 struct CaptionCompletionTests {
     private let box = CGRect(x: 40, y: 40, width: 410, height: 84)

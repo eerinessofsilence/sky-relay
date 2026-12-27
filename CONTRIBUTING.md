@@ -9,6 +9,7 @@ swift build -c release
 swift test -c release --no-parallel
 swift run reply-probe
 swift run voice-budget
+swift run -c release --skip-build sky-relay-demo --silent
 git diff --check
 ```
 

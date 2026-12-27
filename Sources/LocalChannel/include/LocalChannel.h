@@ -13,3 +13,5 @@ int sv_input(void *bytes, int capacity);
 int sv_hotkeys(int enabled, void (*callback)(int));
 int sv_connect_turn(const char *path);
 int sv_accept_turn(int listener);
+int sv_monitor_key(void);
+void sv_monitor_interrupts(void);

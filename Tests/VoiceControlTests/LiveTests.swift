@@ -6,6 +6,10 @@ import ReplyRecognition
 @testable import VoiceControl
 @testable import SkydiveVoice
 
+private struct MissingAccess: KeySource {
+    func read() throws -> String { throw SpeechError.key }
+}
+
 private struct DummyAccess: KeySource {
     func read() throws -> String { UUID().uuidString }
 }
@@ -36,10 +40,10 @@ private struct DummyAccess: KeySource {
     let profile: LiveProfile
     var desk: VoiceDesk { rig.desk }
 
-    init(monthly: Int = 2000, player: (any Player)? = nil) throws {
+    init(monthly: Int = 2000, player: (any Player)? = nil, keys: any KeySource = DummyAccess()) throws {
         rig = try Rig()
         account = LiveAccount(directory: rig.folder.appendingPathComponent("real-test"),
-            defaults: rig.settings, transport: endpoint, keys: DummyAccess(), player: player ?? rig.output)
+            defaults: rig.settings, transport: endpoint, keys: keys, player: player ?? rig.output)
         profile = try LiveProfile(nik: String(repeating: "N", count: 20),
                                   hope: String(repeating: "H", count: 20), monthly: monthly)
         try account.configure(profile)
@@ -1355,5 +1359,162 @@ extension AutoVoiceTests {
             })
         #expect(f.endpoint.requests.count == 1)
         #expect(try f.account.usage().month == 12)
+    }
+}
+
+extension AutoVoiceTests {
+    private func freshCaption(_ phrase: String) async throws -> Caption {
+        let image = try panel(phrase)
+        return try await Task.detached { try Caption(image: image) }.value
+    }
+
+    @Test func v14LocalNeedsNoAccountAndOffCancelsRender() async throws {
+        let r = try Rig()
+        defer { r.clean() }
+        let d = r.desk
+        let id = d.workflowID
+        let c = try await freshCaption("Sound check.")
+        _ = try d.execute(.engine(.local))
+        try #require(d.live == nil && d.canStartSpeech && d.startsLocally)
+        try #require(d.beginReview() && d.beginAutomatic(expected: id, hopeOnly: false))
+        #expect(throws: SpeechError.denied) { try d.execute(.engine(.elevenlabs)) }
+        d.renderer = { text, language in
+            #expect(language == .english && text == "Sound check.")
+            return Data(count: 2400)
+        }
+        let stale = await d.speakCaption(c.reply, expected: id, current: { false }, verified: { true })
+        #expect(!stale && !d.busy)
+        await d.speakCaption(c.reply, expected: id, verified: { true })
+        try await r.waitForAudio()
+        r.output.finish()
+        await d.speakCaption(c.reply, expected: id, verified: { true })
+        r.output.finish()
+        #expect(d.stats.deviceStarts == 2 && d.stats.hits == 1 && d.stats.saved == 0)
+        #expect(d.stats.requests == 0 && r.stream.started == 0)
+        _ = try d.execute(.clearCache)
+        d.renderer = { _, _ in
+            try? await Task.sleep(for: .milliseconds(80))
+            return Data(count: 2400)
+        }
+        await d.speakCaption(c.reply, expected: id, verified: { true })
+        d.stop()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(r.output.bytes == 4800 && !d.canReplay && !d.busy)
+    }
+
+    @Test func v14FallbackIsStickyOnlyOnDefiniteRefusal() async throws {
+        let c = try await freshCaption("Sound check.")
+        for reason: SpeechError in [.provider(401, .payment), .offline, .interrupted, .timeout] {
+            let f = try LiveRig()
+            defer { f.rig.clean() }
+            let d = f.desk
+            let id = d.workflowID
+            _ = try d.execute(.engine(.auto))
+            d.renderer = { _, _ in Data(count: 2400) }
+            try #require(d.beginReview() && d.beginAutomatic(expected: id, hopeOnly: false))
+            await d.speakCaption(c.reply, expected: id, verified: { true })
+            f.endpoint.callback?(.failure(reason))
+            d.updateAutomatic(.waiting)
+            if reason == .offline || reason == .provider(401, .payment) {
+                try await f.rig.waitForAudio()
+                f.rig.output.finish()
+                #expect(d.usesDevice && d.continuous)
+                if reason != .offline { #expect(try d.execute(.explain).contains("payment_issue")) }
+                await d.speakCaption(c.reply, expected: id, verified: { true })
+                f.rig.output.finish()
+                #expect(d.stats.deviceStarts == 2 && d.stats.hits == 1)
+            } else {
+                #expect(d.mode == .off && d.reason == .network && f.rig.output.bytes == 0)
+            }
+            #expect(f.endpoint.requests.count == 1 && d.stats.requests == 1)
+            #expect(try f.account.usage().unknown == 12)
+        }
+    }
+
+    @Test func v14MissingKeyRequiresFreshSourceForFallback() async throws {
+        let f = try LiveRig(keys: MissingAccess())
+        defer { f.rig.clean() }
+        let d = f.desk
+        let id = d.workflowID
+        let c = try await freshCaption("Sound check.")
+        _ = try d.execute(.engine(.auto))
+        d.renderer = { _, _ in Data(count: 2400) }
+        try #require(d.beginReview() && d.beginAutomatic(expected: id, hopeOnly: false))
+        let stale = await d.speakCaption(c.reply, expected: id, revalidate: { false }, verified: { true })
+        #expect(!stale && !d.busy && !d.usesDevice)
+        let accepted = await d.speakCaption(c.reply, expected: id, verified: { true })
+        try await f.rig.waitForAudio()
+        f.rig.output.finish()
+        #expect(accepted && d.stats.deviceStarts == 1 && f.endpoint.requests.isEmpty)
+        #expect(try f.account.usage().month == 0)
+    }
+
+    @Test func v14NoFallbackAfterAudioOrSkip() async throws {
+        let c = try await freshCaption("Sound check.")
+        for skip in [true, false] {
+            let f = try LiveRig()
+            defer { f.rig.clean() }
+            let d = f.desk
+            _ = try d.execute(.engine(.auto))
+            d.renderer = { _, _ in Issue.record("Повтор после начала аудио"); return Data(count: 2400) }
+            try #require(d.beginReview() && d.beginAutomatic(expected: d.workflowID, hopeOnly: false))
+            await d.speakCaption(c.reply, expected: d.workflowID, verified: { true })
+            if skip {
+                _ = try d.execute(.skip)
+            } else {
+                let url = try #require(f.endpoint.requests.first?.url)
+                f.endpoint.callback?(.response(url: url, status: 200, type: "audio/pcm", size: nil, reported: nil))
+                f.endpoint.callback?(.bytes(Data(count: 2400)))
+            }
+            f.endpoint.callback?(.failure(.offline))
+            d.updateAutomatic(.waiting)
+            #expect(d.reason == .network && d.stats.deviceStarts == 0)
+        }
+    }
+
+    @Test func v14DictionaryAccountingAndReplayOrder() async throws {
+        let f = try LiveRig()
+        defer { f.rig.clean() }
+        let d = f.desk
+        _ = try d.execute(.dictionary(["add", "Sound", "Проверка"]))
+        let id = d.workflowID
+        let first = try await freshCaption("Sound check.")
+        let second = try await freshCaption("Проверка не пройдена.")
+        try #require(d.beginReview() && d.beginAutomatic(expected: id, hopeOnly: false))
+        for c in [first, second, first] {
+            await d.speakCaption(c.reply, expected: id, verified: { true })
+            if !d.speech.cacheHit { try f.endpoint.finish() }
+            f.rig.output.finish()
+        }
+        let data = try #require(f.endpoint.requests.first?.httpBody)
+        let payload = try #require(try JSONSerialization.jsonObject(with: data) as? [String: String])
+        #expect(payload["text"] == "Проверка check." && payload["language_code"] == "en")
+        #expect(try f.account.usage().month == 15 + second.reply.text.utf16.count)
+        #expect(d.stats.saved == 15 && d.stats.startsByLanguage == ["ru": 1, "en": 2])
+        for (n, language) in [(2, SpokenLanguage.russian), (3, .english), (1, .english)] {
+            _ = try d.execute(.history(n, true))
+            #expect(d.activeLanguage == language && d.speech.repeating)
+            f.rig.output.finish()
+        }
+        #expect(d.stats.starts == 3 && f.endpoint.requests.count == 2 && d.speed == 100)
+        _ = try d.execute(.clearCache)
+        #expect(throws: SpeechError.denied) { try d.execute(.history(1, false)) }
+    }
+
+    @Test func v14PassiveComparisonNeverAdvancesActualGate() async throws {
+        let c = try await freshCaption("Sound check.")
+        let revision = try await freshCaption("Settings updated.")
+        let queued = CaptionQueue()
+        var result = GateComparison()
+        queued.compare = { result.record(actual: $0, fast: $1, aggressive: $2) }
+        #expect(queued.observe([c], at: .zero) == nil)
+        #expect(queued.observe([c], at: .milliseconds(260)) == nil)
+        let timing = FrameTiming(wait: .milliseconds(4), scan: .milliseconds(76), ocr: .milliseconds(60))
+        #expect(queued.observe([revision], at: .milliseconds(320), timing: timing) == nil)
+        #expect(queued.observe([revision], at: .milliseconds(820)) == nil)
+        let item = try #require(queued.observe([revision], at: .milliseconds(940)))
+        #expect(item.timing.ocr == .milliseconds(60) && item.since == .milliseconds(320))
+        #expect(result.report.contains("620 мс") && result.report.contains("500 мс"))
+        #expect(result.report.contains("риск раннего чтения 1"))
     }
 }
