@@ -4,11 +4,16 @@
 
 ## Подключение
 
-Требуются собранное приложение sky-relay 0.13.0 и локальный Codex с поддержкой [хуков](https://developers.openai.com/codex/hooks/). В корне проекта выполните команды по очереди.
+Требуются [собранное приложение](INSTALL.md) sky-relay версии 0.13.0 или новее и локальный Codex с поддержкой [хуков](https://developers.openai.com/codex/hooks/). Начните с локальной проверки в корне проекта. Она использует временную копию настроек.
 
 ```sh
 swift build -c release --product sky-relay-hook
 python3 -B -I Packaging/check_hook.py
+```
+
+**Следующий шаг изменит ваши настройки Codex.** Выполните его только для подключения сигнала. Для чтения ответов Skydive он не нужен.
+
+```sh
 python3 -B -I integration/codex_hook.py install
 python3 -B -I integration/codex_hook.py status
 ```

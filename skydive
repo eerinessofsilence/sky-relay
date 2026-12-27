@@ -6,43 +6,54 @@ bin="$app/Contents/MacOS/skydive-voice"
 
 help() {
   cat <<'HELP'
-skydive --demo [--silent]     Синтетические ответы без Skydive и сети
-skydive --engine elevenlabs|local|auto   Выбор синтеза при выключенном чтении
-skydive --dictionary add Слово Произношение | remove Слово | list | clear
-skydive --monitor     Панель сеанса, P пауза, N пропуск, R повтор, Q выход из панели
-skydive --explain     Последний результат и этапы до плеера
-skydive --benchmark   Сравнить ожидание готовности на уже обработанных кадрах
-skydive --replay [1…16] [--slow]   Номер от последнего, замедленный повтор
-skydive --check       Проверить плашку Skydive локально, до 30 с, без отправки
-skydive --on          Озвучивать видимые и новые ответы до --off
-skydive --new-only    Включить, пропустив уже видимые ответы
-skydive --queue sequential|latest   Очередь или только последний ответ
-skydive --output headphones|any     Наушники или любой начальный выход
-skydive --skip        Пропустить звучащую реплику
-skydive --cache-clear Очистить кэш и повтор
-skydive --voices      Голоса и параметры без полных ID
-skydive --volume-ru 35 | --volume-en 40   Громкость для языка
-skydive --speed-ru 1.15 | --speed-en 1.05 Темп для языка
-skydive --doctor      Проверить настройки без захвата и отправки
-skydive --version     Версия локальной сборки
-skydive --watch       Показывать изменения состояния до Ctrl+C
-skydive --stats --json   Статистика текущего процесса в JSON
-skydive --hotkeys on|off|status     ⌃⌥⌘ P / N / R / S
-skydive --codex on|off|status       Локальный сигнал завершения хода Codex
-skydive --once        Озвучить один ответ и остановиться
-skydive --limit 120   Месячный лимит символов от 1 до 150000
-skydive --off         Остановить захват и звук (также --stop)
-skydive --volume 35   Громкость голоса от 0 до 100
-skydive --speed 1.2   Темп от 0.5 до 2.0, обычный 1.0
-skydive --pause       Приостановить чтение и звук в режиме --on
-skydive --resume      Продолжить сеанс
-skydive --stats       Задержка, возможные пропуски, кэш и расход
-skydive --autostart status|on|off   Запуск при входе в Mac без чтения экрана
-skydive --status      Состояние и результат проверки
-skydive --usage       Расход символов
-skydive --setup       Голоса и ключ через скрытый ввод после --quit
-skydive --access      Запросить доступ macOS к записи экрана
-skydive --quit        Завершить фоновый процесс
+sky-relay · озвучка ответов Skydive на macOS
+Использование     skydive --команда [параметры]
+
+Первый запуск
+  --demo                      Синтетические кадры и системная речь без Skydive
+  --demo --silent             Без синтеза и вывода звука
+  --demo --render-only        Проверить системный синтез без вывода звука
+  --engine local              Использовать голоса macOS без ключа
+  --engine elevenlabs         ElevenLabs по умолчанию, нужен --setup
+  --engine auto               Разрешить сеть и переход на macOS при отказе
+  --access                    Запросить у macOS доступ к записи экрана
+  --check                     Проверить окно до 30 с без синтеза и отправки
+  --doctor                    Проверить настройки без захвата и отправки
+  --version                   Показать версию сборки
+  --help, -h                  Показать эту справку
+
+Сеанс · в elevenlabs и auto текст может уйти провайдеру
+  --once                      Один видимый ответ, до 30 с
+  --new-only                  Пропустить начальные плашки и читать новые
+  --on                        Читать видимые и новые ответы до --off
+  --pause, --resume           Приостановить или продолжить непрерывное чтение
+  --skip                      Пропустить текущую реплику
+  --replay [1…16] [--slow]    Повтор из памяти, 1 означает последний ответ
+  --cache-clear               Очистить кэш и историю повтора
+  --off, --stop               Остановить чтение, звук и очистить кэш
+  --quit                      Завершить фоновый процесс
+
+Наблюдение
+  --monitor                   P пауза, N пропуск, R повтор, Q закрыть панель
+  --watch                     Следить за состоянием до Ctrl+C
+  --status                    Состояние сервиса и результат --check
+  --explain                   Последний результат и этапы до плеера
+  --stats [--json]            Задержки, отказы, кэш и расход
+  --benchmark                 Сравнить выдержку на уже обработанных кадрах
+  --usage                     Проверить расход ElevenLabs
+
+Настройки
+  --setup                     Настроить ElevenLabs через скрытый ввод после --quit
+  --limit 120                 Месячный предел 1…150000 единиц UTF-16
+  --voices                    Голоса и параметры без полных ID
+  --volume 35                 Громкость 0…100, также --volume-ru и --volume-en
+  --speed 1.2                 Темп 0.5…2.0, также --speed-ru и --speed-en
+  --dictionary add SQL ЭсКьюЭл   Произношение · remove SQL, list, clear
+  --queue sequential|latest   По очереди или только последний ответ
+  --output headphones|any     Только наушники или любой начальный выход
+  --hotkeys on|off|status     Сочетания ⌃⌥⌘ P / N / R / S
+  --autostart on|off|status   Запуск при входе в Mac без чтения экрана
+  --codex on|off|status       Локальный сигнал Codex Stop после подключения хука
 HELP
 }
 case "${1:-}" in
